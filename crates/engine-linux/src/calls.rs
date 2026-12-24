@@ -1,20 +1,23 @@
 //! The system calls.
 
 use std::sync::LazyLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 
+use crate::Answer;
 use crate::errno::Errno;
-use crate::files::{self, CLOSE_ON_EXEC, READ_WRITE, What, random};
-use crate::memory::{PAGE, Rights};
+use crate::files::{self, CLOSE_ON_EXEC, Files, READ_WRITE, What, random};
+use crate::kernel::End;
+use crate::memory::{Memory, PAGE, Rights};
+use crate::processes::{self, me};
+use crate::rewrite::Codes;
+use crate::shared::kernel;
 use crate::thread::Block;
 use crate::tree::{Id, Kind, Node, Tree, now};
-use crate::{Answer, Process, process};
 
 /// Stands for the current directory in the place of a descriptor.
 const HERE: i32 = -100;
-const PROCESS_ID: u64 = 1;
 
 /// Whether to tell every call on the standard error, to look for mistakes in this engine.
 static TRACE: LazyLock<bool> = LazyLock::new(|| std::env::var_os("SILOBOX_TRACE").is_some());
@@ -23,28 +26,163 @@ static TRACE: LazyLock<bool> = LazyLock::new(|| std::env::var_os("SILOBOX_TRACE"
 pub unsafe extern "C" fn serve(block: *mut Block) {
     // SAFETY: only `thread::enter` calls here, with the block of this thread.
     let block = unsafe { &mut *block };
-    let r = &block.registers;
-    let number = r.rax;
-    let a = [r.rdi, r.rsi, r.rdx, r.r10, r.r8, r.r9];
-    let answer = match number {
+    loop {
+        let r = &block.registers;
+        let number = r.rax;
+        let a = [r.rdi, r.rsi, r.rdx, r.r10, r.r8, r.r9];
+        // rt_sigreturn: the registers are the ones of before, and nothing else is to be done.
+        if number == 15 {
+            let again = kernel(|k| me(k, |p| p.signals.leave(&p.memory, &mut block.registers)));
+            match again {
+                Ok(true) => continue,
+                Ok(false) if processes::has_signals() => processes::deal_with_signals(block, None),
+                Ok(false) => {}
+                Err(_) => processes::finish(block, End::Signal(11)),
+            }
+            return;
+        }
+        let answer = answer(block, number, a);
+        if *TRACE {
+            eprintln!("{} [{number}] {a:x?} = {answer:x?}", processes::current());
+        }
+        if block.is_leaving() {
+            return;
+        }
+        if answer == Err(Errno::PIPE) {
+            processes::broken_pipe();
+        }
+        // After `execve` there is a new program, which finds nothing there.
+        block.registers.rax = match answer {
+            Ok(value) => value,
+            Err(error) => i64::from(-error.0).cast_unsigned(),
+        };
+        if processes::has_signals() {
+            let call = (answer == Err(Errno::INTR)).then_some(number);
+            processes::deal_with_signals(block, call);
+        }
+        return;
+    }
+}
+
+fn answer(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
+    match number {
         // exit, exit_group
         60 | 231 => {
-            block.leave(a[0] as i32 & 0xff);
+            processes::finish(block, End::Code(a[0] as u8));
             Ok(0)
         }
+        56..=58 => processes::fork(block, number, a),
+        59 => processes::exec_call(block, a),
         158 => arch_prctl(block, a),
-        // nanosleep, clock_nanosleep: without the lock.
         35 => sleep(0, 0, a[0]),
         230 => sleep(a[0], a[1], a[2]),
-        _ => process(|p| p.serve(number, a)),
-    };
-    if *TRACE {
-        eprintln!("[{number}] {a:x?} = {answer:x?}");
+        _ => {
+            if let Some(answer) = processes::serve(number, a) {
+                return answer;
+            }
+            let (until, late) = match number {
+                // poll, in milliseconds, or for as long as it takes.
+                7 if a[2] as i32 >= 0 => {
+                    let time = Duration::from_millis(u64::from(a[2] as u32));
+                    (Some(Instant::now() + time), Ok(0))
+                }
+                271 if a[2] != 0 => (Some(Instant::now() + time_at(a[2])?), Ok(0)),
+                _ => (None, Ok(0)),
+            };
+            let answer = processes::wait(until, late, |k| {
+                let Some(process) = k.processes.get_mut(&processes::current()) else {
+                    return Err(Errno::SRCH);
+                };
+                let answer = Call {
+                    memory: &mut process.memory,
+                    files: &mut process.files,
+                    tree: &mut k.tree,
+                    codes: &mut k.codes,
+                }
+                .serve(number, a);
+                process.waits.clear();
+                process.waits.append(&mut process.files.waits);
+                answer
+            });
+            if answer == Err(Errno::OUTSIDE) {
+                return outside(number, a);
+            }
+            answer
+        }
     }
-    block.registers.rax = match answer {
-        Ok(value) => value,
-        Err(error) => i64::from(-error.0).cast_unsigned(),
-    };
+}
+
+/// Reads and writes on what silobox was started with, without the lock: it may take long.
+fn outside(number: u64, a: [u64; 6]) -> Answer {
+    let reads = number == 0 || number == 19;
+    let (which, pieces) = kernel(|k| {
+        me(k, |p| {
+            let What::Standard(which) = p.files.what(a[0])? else {
+                return Err(Errno::BADF);
+            };
+            let mut pieces = Vec::new();
+            if number < 2 {
+                pieces.push((a[1], a[2]));
+            } else {
+                for i in 0..a[2] {
+                    let at = a[1] + i * 16;
+                    pieces.push((p.memory.number(at)?, p.memory.number(at + 8)?));
+                }
+            }
+            if pieces
+                .iter()
+                .all(|&(at, size)| p.memory.allows(at, size, reads))
+            {
+                Ok((which as usize, pieces))
+            } else {
+                Err(Errno::FAULT)
+            }
+        })
+    })?;
+    let which = which as u32;
+    let mut done = 0;
+    for &(at, size) in &pieces {
+        if size == 0 {
+            continue;
+        }
+        // SAFETY: just checked that the program has it, and it is waiting.
+        let part = unsafe {
+            if reads {
+                let buffer = std::slice::from_raw_parts_mut(at as *mut u8, size as usize);
+                files::read_standard(which, buffer)
+            } else {
+                files::write_standard(
+                    which,
+                    std::slice::from_raw_parts(at as *const u8, size as usize),
+                )
+            }
+        };
+        match part {
+            Ok(part) => {
+                done += part;
+                if part < size {
+                    break;
+                }
+            }
+            Err(error) if done == 0 => return Err(error),
+            Err(_) => break,
+        }
+    }
+    Ok(done)
+}
+
+/// The time in a structure of the program.
+fn time_at(address: u64) -> Result<Duration, Errno> {
+    let (seconds, nanoseconds) = kernel(|k| {
+        me(k, |p| {
+            Ok::<_, Errno>((p.memory.number(address)?, p.memory.number(address + 8)?))
+        })
+    })?;
+    if seconds > i64::MAX as u64 || nanoseconds >= 1_000_000_000 {
+        return Err(Errno::INVAL);
+    }
+    // More than a century is for ever.
+    Ok(Duration::new(seconds.min(1 << 32), nanoseconds as u32))
 }
 
 fn arch_prctl(block: &mut Block, a: [u64; 6]) -> Answer {
@@ -56,25 +194,19 @@ fn arch_prctl(block: &mut Block, a: [u64; 6]) -> Answer {
         0x1002 => Err(Errno::PERM),
         0x1003 => {
             let pointer = block.pointer();
-            process(|p| p.memory.put(a[1], &pointer.to_le_bytes())).map(|()| 0)
+            kernel(|k| me(k, |p| p.memory.put(a[1], &pointer.to_le_bytes()))).map(|()| 0)
         }
         _ => Err(Errno::INVAL),
     }
 }
 
 fn sleep(clock: u64, flags: u64, address: u64) -> Answer {
-    let (seconds, nanoseconds) =
-        process(|p| Ok::<_, Errno>((p.memory.number(address)?, p.memory.number(address + 8)?)))?;
-    if seconds > i64::MAX as u64 || nanoseconds >= 1_000_000_000 {
-        return Err(Errno::INVAL);
-    }
-    let mut time = Duration::new(seconds, nanoseconds as u32);
+    let mut time = time_at(address)?;
     if flags & 1 != 0 {
         let (seconds, nanoseconds) = clock_time(clock)?;
         time = time.saturating_sub(Duration::new(seconds.cast_unsigned(), nanoseconds));
     }
-    std::thread::sleep(time);
-    Ok(0)
+    processes::sleep(time)
 }
 
 /// What a clock says, in seconds and nanoseconds.
@@ -221,7 +353,15 @@ impl Facts {
     }
 }
 
-impl Process {
+/// What most calls need of the state of the container.
+struct Call<'a> {
+    memory: &'a mut Memory,
+    files: &'a mut Files,
+    tree: &'a mut Tree,
+    codes: &'a mut Codes,
+}
+
+impl Call<'_> {
     /// Where a path starts, for calls that take a descriptor with it.
     fn from(&self, descriptor: u64, path: &str) -> Result<Id, Errno> {
         if descriptor as i32 == HERE || path.starts_with('/') {
@@ -245,22 +385,22 @@ impl Process {
         const NO_FOLLOW: u64 = 0x100;
         if flags & EMPTY != 0 && (path == 0 || self.memory.text(path)?.is_empty()) {
             if descriptor as i32 == HERE {
-                return Ok(Facts::of(&self.tree, self.files.current));
+                return Ok(Facts::of(self.tree, self.files.current));
             }
             return Ok(match self.files.what(descriptor)? {
-                What::Node(id) => Facts::of(&self.tree, id),
-                What::Standard(_) => Facts::standard(),
+                What::Node(id) => Facts::of(self.tree, id),
+                _ => Facts::standard(),
             });
         }
         let id = self.find(descriptor, path, flags & NO_FOLLOW == 0)?;
-        Ok(Facts::of(&self.tree, id))
+        Ok(Facts::of(self.tree, id))
     }
 
     fn open(&mut self, from: u64, path: u64, flags: u64, mode: u64) -> Answer {
         let path = self.memory.text(path)?;
         let from = self.from(from, &path)?;
         self.files
-            .open(&mut self.tree, from, &path, flags as u32, mode as u32)
+            .open(self.tree, from, &path, flags as u32, mode as u32)
     }
 
     fn make(&mut self, from: u64, path: u64, kind: Option<Kind>, mode: u64) -> Answer {
@@ -371,12 +511,12 @@ impl Process {
 
     fn read(&mut self, descriptor: u64, to: u64, size: u64, at: Option<u64>) -> Answer {
         let buffer = self.memory.write(to, size)?;
-        self.files.read(&self.tree, descriptor, buffer, at)
+        self.files.read(self.tree, descriptor, buffer, at)
     }
 
     fn write(&mut self, descriptor: u64, from: u64, size: u64, at: Option<u64>) -> Answer {
         let bytes = self.memory.read(from, size)?;
-        self.files.write(&mut self.tree, descriptor, bytes, at)
+        self.files.write(self.tree, descriptor, bytes, at)
     }
 
     fn map(&mut self, a: [u64; 6]) -> Answer {
@@ -415,13 +555,16 @@ impl Process {
             return Err(Errno::NODEV);
         }
         let contents = contents.get(offset as usize..).unwrap_or_default();
-        self.memory.map_with(at, size, rights, contents)
+        self.memory.map_with(at, size, rights, contents, self.codes)
     }
 
     /// `poll`. Files are always ready, and so is, for now, what silobox was started with: reading
     /// from it waits.
     fn poll(&mut self, list: u64, count: u64) -> Answer {
-        const READY: u16 = 1 | 4;
+        const READ: u16 = 1;
+        const WRITE: u16 = 4;
+        const ERROR: u16 = 8;
+        const CLOSED: u16 = 0x10;
         const NOT_OPEN: u16 = 0x20;
         if count > files::MOST as u64 {
             return Err(Errno::INVAL);
@@ -431,16 +574,28 @@ impl Process {
             let entry = self.memory.number(list + i * 8)?;
             let descriptor = entry as u32;
             let wanted = (entry >> 32) as u16;
-            let found = if descriptor.cast_signed() < 0 {
-                0
-            } else if self.files.what(u64::from(descriptor)).is_ok() {
-                wanted & READY
-            } else {
-                NOT_OPEN
-            };
+            let mut found = 0;
+            if descriptor.cast_signed() >= 0 {
+                match self.files.ready(u64::from(descriptor)) {
+                    Ok((read, write, closed, key)) => {
+                        found |= if read { wanted & READ } else { 0 };
+                        found |= if write { wanted & WRITE } else { 0 };
+                        if closed {
+                            let writes = self.files.flags(u64::from(descriptor))? & 3 != 0;
+                            found |= if writes { ERROR } else { CLOSED };
+                        }
+                        self.files.waits.extend(key);
+                    }
+                    Err(_) => found = NOT_OPEN,
+                }
+            }
             ready += u64::from(found != 0);
             self.memory.put(list + i * 8 + 6, &found.to_le_bytes())?;
         }
+        if ready == 0 {
+            return Err(Errno::WAIT);
+        }
+        self.files.waits.clear();
         Ok(ready)
     }
 
@@ -503,7 +658,7 @@ impl Process {
             1 => self.write(a[0], a[1], a[2], None),
             2 => self.open(HERE, a[0], a[1], a[2]),
             257 => self.open(a[0], a[1], a[2], a[3]),
-            3 => self.files.close(&mut self.tree, a[0]).map(|()| 0),
+            3 => self.files.close(self.tree, a[0]).map(|()| 0),
             // stat, fstat, lstat, newfstatat
             4 => self
                 .facts(HERE, a[0], 0)
@@ -521,14 +676,14 @@ impl Process {
                 .facts(a[0], a[1], a[2])
                 .and_then(|f| self.put(a[4], &f.statx())),
             7 | 271 => self.poll(a[0], a[1]),
-            8 => self.files.seek(&self.tree, a[0], a[1].cast_signed(), a[2]),
+            8 => self.files.seek(self.tree, a[0], a[1].cast_signed(), a[2]),
             9 => self.map(a),
             10 => {
                 let end = a[0]
                     .checked_add(crate::memory::pages(a[1])?)
                     .ok_or(Errno::NOMEM)?;
                 self.memory
-                    .protect(a[0]..end, Rights(a[2] as u32 & 7))
+                    .protect(a[0]..end, Rights(a[2] as u32 & 7), self.codes)
                     .map(|()| 0)
             }
             11 => {
@@ -538,17 +693,13 @@ impl Process {
                 self.memory.unmap(a[0]..end).map(|()| 0)
             }
             12 => Ok(self.memory.brk(a[0])),
-            // rt_sigaction, rt_sigprocmask, sigaltstack: accepted, as no signal can come yet.
-            13 | 14 | 131 => {
-                let size = [32, a[3].min(8), 24][if number == 131 {
-                    2
-                } else {
-                    number as usize - 13
-                }];
-                if number != 131 && a[2] != 0 {
-                    self.put(a[2], &vec![0; size as usize])?;
-                }
-                Ok(0)
+            // sigaltstack: handlers run on the normal one.
+            131 => Ok(0),
+            22 | 293 => {
+                let flags = if number == 22 { 0 } else { a[1] as u32 };
+                let (reader, writer) = self.files.pipe(self.tree, flags)?;
+                let ends = (reader | writer << 32).to_le_bytes();
+                self.put(a[0], &ends)
             }
             // ioctl: there is no terminal yet.
             16 => self.files.what(a[0]).and(Err(Errno::NOTTY)),
@@ -562,25 +713,23 @@ impl Process {
             // sched_yield, madvise, fsync, fdatasync, flock, fadvise64
             24 | 28 | 74 | 75 | 73 | 221 => Ok(0),
             32 => self.files.copy(a[0], 0, false),
-            33 => self.files.copy_to(&mut self.tree, a[0], a[1], false),
+            33 => self.files.copy_to(self.tree, a[0], a[1], false),
             292 if a[0] == a[1] => Err(Errno::INVAL),
             292 => {
                 let close = a[2] as u32 & CLOSE_ON_EXEC != 0;
-                self.files.copy_to(&mut self.tree, a[0], a[1], close)
+                self.files.copy_to(self.tree, a[0], a[1], close)
             }
-            // getpid, gettid, getpgrp, getpgid, getsid, set_tid_address
-            39 | 186 | 111 | 121 | 124 | 218 => Ok(PROCESS_ID),
-            // getppid; getuid, getgid, geteuid, getegid; getgroups
-            110 | 102 | 104 | 107 | 108 | 115 => Ok(0),
-            // setuid, setgid, setpgid, set_robust_list
-            105 | 106 | 109 | 273 => Ok(0),
+            // getuid, getgid, geteuid, getegid; getgroups
+            102 | 104 | 107 | 108 | 115 => Ok(0),
+            // setuid, setgid, set_robust_list
+            105 | 106 | 273 => Ok(0),
             63 => self.names(a[0]),
             72 => self.control(a),
             76 => {
                 let id = self.find(HERE, a[0], true)?;
-                files::resize(&mut self.tree, id, a[1]).map(|()| 0)
+                files::resize(self.tree, id, a[1]).map(|()| 0)
             }
-            77 => self.files.resize(&mut self.tree, a[0], a[1]).map(|()| 0),
+            77 => self.files.resize(self.tree, a[0], a[1]).map(|()| 0),
             79 => {
                 let path = self.tree.path(self.files.current) + "\0";
                 if path.len() as u64 > a[1] {
@@ -665,7 +814,7 @@ impl Process {
             97 => self.limits(a[0], a[1]),
             302 => self.limits(a[1], a[3]),
             217 => {
-                let out = self.files.list(&self.tree, a[0], a[2] as usize)?;
+                let out = self.files.list(self.tree, a[0], a[2] as usize)?;
                 self.put(a[1], &out)?;
                 Ok(out.len() as u64)
             }

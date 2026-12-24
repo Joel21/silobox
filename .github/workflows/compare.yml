@@ -1,0 +1,57 @@
+# Times the same Alpine programs on this engine and on Elfo (https://github.com/erycson/Elfo),
+# one after the other on the same machine. Started by hand.
+name: Compare
+on:
+  workflow_dispatch:
+jobs:
+  alpine:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    defaults: {run: {shell: pwsh}}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/checkout@v5
+        with:
+          repository: erycson/Elfo
+          ref: b9a4641688c6a3d199db7dad610313332101be40
+          path: elfo
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            elfo
+      - name: Build both
+        run: |
+          cargo test --release --locked -p silobox-engine-linux --test alpine --no-run
+          cd elfo && cargo build --release --locked
+      - name: Compare
+        run: |
+          curl.exe -sSfLO https://dl-cdn.alpinelinux.org/alpine/v3.22/releases/x86_64/alpine-minirootfs-3.22.0-x86_64.tar.gz
+          $own = (Get-ChildItem target\release -Recurse -Filter 'alpine-*.exe')[0].FullName
+          $elfo = "$pwd\elfo\target\release\elfo.exe"
+          $env:ELFO_HOME = "$env:RUNNER_TEMP\elfo"
+          & $elfo run --rm alpine:3.22 true 2>&1 | Out-Null
+          $tests = [ordered]@{
+            '10 M system calls' = 'time dd if=/dev/zero of=/dev/null bs=1 count=5000000'
+            '500 fork + exec' = 'time sh -c ''i=0; while [ $i -lt 500 ]; do /bin/true; i=$((i+1)); done'''
+            '500 fork' = 'time sh -c ''i=0; while [ $i -lt 500 ]; do (:); i=$((i+1)); done'''
+            '200 pipelines of 3' = 'time sh -c ''i=0; while [ $i -lt 200 ]; do echo a | cat | cat >/dev/null; i=$((i+1)); done'''
+            '2000 small files' = 'time sh -c ''mkdir /tmp/d; i=0; while [ $i -lt 2000 ]; do echo $i > /tmp/d/$i; i=$((i+1)); done; cat /tmp/d/* | wc -l; rm -r /tmp/d'''
+            'shell arithmetic' = 'time sh -c ''i=0; while [ $i -lt 1000000 ]; do i=$((i+1)); done'''
+          }
+          function Seconds($lines) {
+            $real = "$lines" -match 'real\s+(\d+)m\s*([\d.]+)s'
+            if ($real) { 60 * $Matches[1] + [double]$Matches[2] } else { "failed: $lines" }
+          }
+          "| What | silobox | Elfo |`n|---|---|---|"
+          foreach ($name in $tests.Keys) {
+            $a = @(); $b = @()
+            # Taking turns, for whatever else the machine does to fall on both.
+            foreach ($i in 1..5) {
+              $a += Seconds (& $own guest alpine-minirootfs-3.22.0-x86_64.tar.gz /bin/sh -c $tests[$name] 2>&1)
+              $b += Seconds (& $elfo run --rm alpine:3.22 sh -c $tests[$name] 2>&1)
+            }
+            "| $name | $($a -join ' / ') | $($b -join ' / ') |"
+          }
+          exit 0

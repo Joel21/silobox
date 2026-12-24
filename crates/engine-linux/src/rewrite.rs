@@ -21,10 +21,101 @@ const DETOUR: usize = 160;
 /// Where each `int3` leads.
 static TRAPS: Mutex<Option<HashMap<u64, u64>>> = Mutex::new(None);
 
+/// All the traps, for a child to have them.
+pub fn traps() -> Vec<(u64, u64)> {
+    let traps = TRAPS.lock().unwrap_or_else(PoisonError::into_inner);
+    let all = traps.iter().flatten();
+    all.map(|(&from, &to)| (from, to)).collect()
+}
+
+/// Changes all the traps. Not to be called with the lock of the container: they are only for
+/// this process.
+pub fn set_traps(new: &[(u64, u64)]) {
+    let mut traps = TRAPS.lock().unwrap_or_else(PoisonError::into_inner);
+    let traps = traps.get_or_insert_default();
+    traps.clear();
+    traps.extend(new.iter().copied());
+}
+
 /// The detour for the `int3` at `address`, if it is one of ours.
 pub fn trap(address: u64) -> Option<u64> {
     let traps = TRAPS.lock().unwrap_or_else(PoisonError::into_inner);
     traps.as_ref()?.get(&address).copied()
+}
+
+/// Code that has already been changed, for the next process that has the same.
+struct Ready {
+    before: Vec<u8>,
+    after: Vec<u8>,
+    detours: Vec<u8>,
+    /// From the code to its detours.
+    distance: u64,
+    /// From the start of the code.
+    traps: Vec<(u64, u64)>,
+}
+
+/// All the code already changed in a container. All of it is the same wherever it is, if the
+/// detours are at the same distance.
+#[derive(Default)]
+pub struct Codes {
+    ready: Vec<Ready>,
+    size: usize,
+}
+
+impl Codes {
+    /// Too little to be worth it, and the most to keep.
+    const LEAST: usize = 16 << 10;
+    const MOST: usize = 256 << 20;
+
+    /// Changes `code`, which is at `base`, if it was seen before. `room` tells whether the
+    /// detours can be at an address, and gets them.
+    pub fn reuse(
+        &self,
+        code: &mut [u8],
+        base: u64,
+        mut room: impl FnMut(u64, &[u8]) -> bool,
+    ) -> bool {
+        for ready in &self.ready {
+            if ready.before != code {
+                continue;
+            }
+            if ready.detours.is_empty() {
+                return true;
+            }
+            if room(base.wrapping_add(ready.distance), &ready.detours) {
+                code.copy_from_slice(&ready.after);
+                let mut traps = TRAPS.lock().unwrap_or_else(PoisonError::into_inner);
+                let new = ready.traps.iter();
+                traps.get_or_insert_default().extend(
+                    new.map(|&(from, to)| (base.wrapping_add(from), base.wrapping_add(to))),
+                );
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Keeps code to use it again.
+    pub fn keep(&mut self, before: Vec<u8>, code: &[u8], base: u64, detours: u64, bytes: &[u8]) {
+        let size = before.len() * 2 + bytes.len();
+        if before.len() < Self::LEAST || self.size + size > Self::MOST {
+            return;
+        }
+        self.size += size;
+        let end = base + code.len() as u64;
+        let traps = traps()
+            .into_iter()
+            .filter(|(from, _)| (base..end).contains(from))
+            .map(|(from, to)| (from - base, to.wrapping_sub(base)))
+            .collect();
+        self.ready.push(Ready {
+            before,
+            after: code.to_vec(),
+            detours: bytes.to_vec(),
+            distance: detours.wrapping_sub(base),
+            traps,
+        });
+    }
 }
 
 /// A system call and what moves with it.

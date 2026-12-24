@@ -2,10 +2,10 @@
 
 use std::arch::x86_64::__cpuid;
 
-use crate::Program;
 use crate::errno::Errno;
 use crate::files::random;
 use crate::memory::{Memory, PAGE, Rights};
+use crate::rewrite::Codes;
 use crate::tree::{Kind, ROOT, Tree};
 
 const STACK: u64 = 8 << 20;
@@ -110,7 +110,7 @@ fn read(file: &[u8]) -> Result<Elf, Errno> {
 }
 
 /// Puts the parts in memory. Returns how much they have moved from the addresses they say.
-fn place(memory: &mut Memory, file: &[u8], elf: &Elf) -> Result<u64, Errno> {
+fn place(memory: &mut Memory, codes: &mut Codes, file: &[u8], elf: &Elf) -> Result<u64, Errno> {
     let down = |address: u64| address & !(PAGE - 1);
     let up = |address: u64| down(address + PAGE - 1);
     let low = elf.parts.iter().map(|p| down(p.address)).min().unwrap_or(0);
@@ -131,7 +131,7 @@ fn place(memory: &mut Memory, file: &[u8], elf: &Elf) -> Result<u64, Errno> {
     for part in &elf.parts {
         let start = base.wrapping_add(down(part.address));
         let end = base.wrapping_add(up(part.address + part.size));
-        memory.protect(start..end, part.rights)?;
+        memory.protect(start..end, part.rights, codes)?;
     }
     Ok(base)
 }
@@ -144,22 +144,38 @@ fn contents<'a>(tree: &'a Tree, path: &str) -> Result<&'a [u8], Errno> {
     }
 }
 
+/// Looks for mistakes in a program without loading it.
+pub fn check(tree: &Tree, path: &str) -> Result<(), Errno> {
+    if let Some(interpreter) = read(contents(tree, path)?)?.interpreter {
+        read(contents(tree, &interpreter)?)?;
+    }
+    Ok(())
+}
+
 /// Loads a program and what it needs to start.
-pub fn load(memory: &mut Memory, tree: &Tree, program: &Program) -> Result<Start, Errno> {
-    let file = contents(tree, &program.path)?;
+pub fn load(
+    memory: &mut Memory,
+    codes: &mut Codes,
+    tree: &Tree,
+    path: &str,
+    arguments: &[String],
+    environment: &[String],
+) -> Result<Start, Errno> {
+    let file = contents(tree, path)?;
     let elf = read(file)?;
-    let base = place(memory, file, &elf)?;
+    let base = place(memory, codes, file, &elf)?;
     let own_entry = base.wrapping_add(elf.entry);
     let mut entry = own_entry;
     let mut interpreter_base = 0;
     if let Some(path) = &elf.interpreter {
         let file = contents(tree, path)?;
         let interpreter = read(file)?;
-        interpreter_base = place(memory, file, &interpreter)?;
+        interpreter_base = place(memory, codes, file, &interpreter)?;
         entry = interpreter_base.wrapping_add(interpreter.entry);
     }
 
     let bottom = memory.map(None, STACK, Rights::WRITE)?;
+    memory.set_stack(bottom..bottom + STACK);
     // The end is left free: Windows reads a bit past the stack when there is an exception.
     let mut top = bottom + STACK - 256;
     let mut push = |bytes: &[u8]| -> Result<u64, Errno> {
@@ -171,16 +187,16 @@ pub fn load(memory: &mut Memory, tree: &Tree, program: &Program) -> Result<Start
         Ok(top)
     };
     let mut text = |text: &str| push(&[text.as_bytes(), &[0]].concat());
-    let path = text(&program.path)?;
+    let path = text(path)?;
     let platform = text("x86_64")?;
-    let mut environment = Vec::new();
-    for variable in &program.environment {
-        environment.push(text(variable)?);
-    }
-    let mut arguments = Vec::new();
-    for argument in &program.arguments {
-        arguments.push(text(argument)?);
-    }
+    let environment = environment
+        .iter()
+        .map(|variable| text(variable))
+        .collect::<Result<Vec<_>, _>>()?;
+    let arguments = arguments
+        .iter()
+        .map(|argument| text(argument))
+        .collect::<Result<Vec<_>, _>>()?;
     let mut seed = [0; 16];
     random(&mut seed)?;
     let seed = push(&seed)?;

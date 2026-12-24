@@ -7,15 +7,17 @@ use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::ops::Range;
 
-use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+use windows_sys::Win32::Foundation::HANDLE;
+use windows_sys::Win32::System::Diagnostics::Debug::{FlushInstructionCache, WriteProcessMemory};
 use windows_sys::Win32::System::Memory::{
-    MEM_COMMIT, MEM_DECOMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
-    PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect,
+    MEM_COMMIT, MEM_DECOMMIT, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ,
+    PAGE_EXECUTE_READWRITE, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, VirtualAlloc,
+    VirtualAllocEx, VirtualFree, VirtualProtect, VirtualProtectEx, VirtualQuery,
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 use crate::errno::Errno;
-use crate::rewrite;
+use crate::rewrite::{self, Codes};
 
 /// Size of a page.
 pub const PAGE: u64 = 4096;
@@ -56,11 +58,13 @@ struct Region {
 }
 
 /// The address space.
+#[derive(Clone)]
 pub struct Memory {
     /// By the address where they start. They do not overlap.
     regions: BTreeMap<u64, Region>,
     /// Start and current end of the heap that `brk` moves.
     heap: Range<u64>,
+    stack: Range<u64>,
     low: bool,
 }
 
@@ -74,30 +78,167 @@ fn windows(ok: bool) -> Result<(), Errno> {
     if ok { Ok(()) } else { Err(Errno::NOMEM) }
 }
 
-impl Memory {
-    /// Reserves the ranges.
-    pub fn new() -> Result<Self, String> {
-        let reserve = |range: Range<u64>| {
-            // SAFETY: only takes addresses that nobody has, or fails.
-            !unsafe {
-                VirtualAlloc(
-                    range.start as *const c_void,
-                    (range.end - range.start) as usize,
-                    MEM_RESERVE,
-                    PAGE_NOACCESS,
-                )
-            }
-            .is_null()
-        };
-        if !reserve(HIGH) {
-            return Err("the addresses for the program are taken".into());
+/// Reserves the ranges in this process. Returns whether the low one is there.
+pub fn reserve() -> Result<bool, String> {
+    let take = |range: Range<u64>| {
+        // SAFETY: only takes addresses that nobody has, or fails.
+        !unsafe {
+            VirtualAlloc(
+                range.start as *const c_void,
+                length(&range),
+                MEM_RESERVE,
+                PAGE_NOACCESS,
+            )
         }
-        Ok(Self {
+        .is_null()
+    };
+    if take(HIGH) {
+        Ok(take(LOW))
+    } else {
+        Err("the addresses for the program are taken".into())
+    }
+}
+
+/// A piece of memory to copy to a child.
+pub struct Part {
+    range: Range<u64>,
+    /// Where its contents matter from. Before it, it only has to be there.
+    from: u64,
+    rights: Rights,
+}
+
+/// Writes in the memory of another process.
+pub fn write_to(process: HANDLE, address: u64, bytes: &[u8]) -> Result<(), Errno> {
+    // SAFETY: Windows checks both.
+    windows(unsafe {
+        WriteProcessMemory(
+            process,
+            address as *const c_void,
+            bytes.as_ptr().cast(),
+            bytes.len(),
+            std::ptr::null_mut(),
+        ) != 0
+    })
+}
+
+impl Part {
+    /// Copies it to the same address of another process, where there is nothing.
+    pub fn copy(&self, process: HANDLE) -> Result<(), Errno> {
+        if self.rights == Rights::NONE {
+            return self.copy_hidden(process);
+        }
+        let start = self.range.start as *const c_void;
+        let size = length(&self.range);
+        // SAFETY: the other one has the range reserved, as this one. The program of this one is
+        // waiting, so its memory stays as it is.
+        unsafe {
+            windows(!VirtualAllocEx(process, start, size, MEM_COMMIT, PAGE_READWRITE).is_null())?;
+            let bytes = std::slice::from_raw_parts(
+                self.from as *const u8,
+                (self.range.end - self.from) as usize,
+            );
+            write_to(process, self.from, bytes)?;
+            if self.rights != Rights::WRITE {
+                let mut old = 0;
+                let rights = self.rights.windows();
+                windows(VirtualProtectEx(process, start, size, rights, &mut old) != 0)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Copies what the program had and has now forbidden. Most often there is nothing.
+    fn copy_hidden(&self, process: HANDLE) -> Result<(), Errno> {
+        let mut at = self.range.start;
+        while at < self.range.end {
+            let mut found = MEMORY_BASIC_INFORMATION::default();
+            // SAFETY: the structure has the size it says.
+            let size = unsafe {
+                VirtualQuery(
+                    at as *const c_void,
+                    &mut found,
+                    size_of::<MEMORY_BASIC_INFORMATION>(),
+                )
+            };
+            windows(size != 0)?;
+            let end = (at + found.RegionSize as u64).min(self.range.end);
+            if found.State == MEM_COMMIT {
+                let range = at..end;
+                set_rights(&range, Rights::WRITE)?;
+                let part = Self {
+                    range: range.clone(),
+                    from: at,
+                    rights: Rights::WRITE,
+                };
+                part.copy(process)?;
+                set_rights(&range, Rights::NONE)?;
+                let mut old = 0;
+                // SAFETY: just committed there.
+                windows(unsafe {
+                    VirtualProtectEx(
+                        process,
+                        at as *const c_void,
+                        length(&range),
+                        PAGE_NOACCESS,
+                        &mut old,
+                    ) != 0
+                })?;
+            }
+            at = end;
+        }
+        Ok(())
+    }
+}
+
+impl Memory {
+    /// Nothing yet. `low` is what [`reserve`] said.
+    pub fn new(low: bool) -> Self {
+        Self {
             regions: BTreeMap::new(),
             // Everything else is given from the other end.
             heap: HIGH.start..HIGH.start,
-            low: reserve(LOW),
-        })
+            stack: 0..0,
+            low,
+        }
+    }
+
+    /// Another with nothing, for the same process of Windows.
+    pub fn empty(&self) -> Self {
+        Self::new(self.low)
+    }
+
+    /// Takes everything back.
+    pub fn clear(&mut self) -> Result<(), Errno> {
+        for (&start, region) in &self.regions {
+            // SAFETY: the pages are in our ranges and the program that had them has ended.
+            windows(unsafe {
+                let size = length(&(start..region.end));
+                VirtualFree(start as *mut c_void, size, MEM_DECOMMIT) != 0
+            })?;
+        }
+        *self = Self::new(self.low);
+        Ok(())
+    }
+
+    /// Says where the first stack is.
+    pub fn set_stack(&mut self, stack: Range<u64>) {
+        self.stack = stack;
+    }
+
+    /// What a child needs. What is under `stack`, where the program is in its stack, does not
+    /// matter, and is most of it.
+    pub fn parts(&self, stack: u64) -> Vec<Part> {
+        let used = stack.saturating_sub(128) & !(PAGE - 1);
+        let parts = self.regions.iter().map(|(&start, region)| Part {
+            range: start..region.end,
+            from: if self.stack.contains(&stack) && (start..region.end).contains(&used) {
+                used
+            } else {
+                start
+            },
+            rights: region.rights,
+        });
+        parts.collect()
     }
 
     fn check(&self, range: &Range<u64>) -> Result<(), Errno> {
@@ -212,6 +353,7 @@ impl Memory {
         size: u64,
         rights: Rights,
         contents: &[u8],
+        codes: &mut Codes,
     ) -> Result<u64, Errno> {
         let start = self.map(at, size, Rights::WRITE)?;
         let count = contents.len().min(size as usize);
@@ -219,7 +361,7 @@ impl Memory {
         unsafe {
             std::ptr::copy_nonoverlapping(contents.as_ptr(), start as *mut u8, count);
         }
-        self.protect(start..start + pages(size)?, rights)?;
+        self.protect(start..start + pages(size)?, rights, codes)?;
         Ok(start)
     }
 
@@ -266,18 +408,30 @@ impl Memory {
 
     /// The text at `address`, up to its NUL.
     pub fn text(&self, address: u64) -> Result<String, Errno> {
+        self.text_up_to(address, 4096).ok_or(Errno::NAMETOOLONG)?
+    }
+
+    /// The same, for the arguments of a program, which may be much longer.
+    pub fn long_text(&self, address: u64) -> Result<String, Errno> {
+        self.text_up_to(address, 128 << 10).ok_or(Errno::TOOBIG)?
+    }
+
+    fn text_up_to(&self, address: u64, most: usize) -> Option<Result<String, Errno>> {
         let mut out = Vec::new();
         let mut at = address;
-        while out.len() < 4096 {
-            let part = self.read(at, PAGE - at % PAGE)?;
+        while out.len() < most {
+            let part = match self.read(at, PAGE - at % PAGE) {
+                Ok(part) => part,
+                Err(error) => return Some(Err(error)),
+            };
             if let Some(end) = part.iter().position(|&b| b == 0) {
                 out.extend(&part[..end]);
-                return Ok(String::from_utf8_lossy(&out).into_owned());
+                return Some(Ok(String::from_utf8_lossy(&out).into_owned()));
             }
             out.extend(part);
             at += part.len() as u64;
         }
-        Err(Errno::NAMETOOLONG)
+        None
     }
 
     /// Takes memory back. What was not given is not a mistake.
@@ -296,7 +450,12 @@ impl Memory {
     }
 
     /// Changes the rights of memory, all of which has to be given already.
-    pub fn protect(&mut self, range: Range<u64>, rights: Rights) -> Result<(), Errno> {
+    pub fn protect(
+        &mut self,
+        range: Range<u64>,
+        rights: Rights,
+        codes: &mut Codes,
+    ) -> Result<(), Errno> {
         if range.is_empty() {
             return Ok(());
         }
@@ -320,7 +479,7 @@ impl Memory {
             // Memory never used until now may have no pages behind it.
             commit(&part, Rights::WRITE)?;
             if rights.executes() && !region.rights.executes() {
-                self.make_runnable(&part)?;
+                self.make_runnable(&part, codes)?;
             }
             set_rights(&part, rights)?;
             self.cut(&part);
@@ -336,29 +495,45 @@ impl Memory {
     }
 
     /// Changes the code in `range`, which is writable, so that its system calls come here.
-    fn make_runnable(&mut self, range: &Range<u64>) -> Result<(), Errno> {
+    fn make_runnable(&mut self, range: &Range<u64>, codes: &mut Codes) -> Result<(), Errno> {
         // SAFETY: committed and writable, and no other thread knows about it yet.
         let code = unsafe { std::slice::from_raw_parts_mut(range.start as *mut u8, length(range)) };
+        let reused = codes.reuse(code, range.start, |at, bytes| {
+            let Ok(size) = pages(bytes.len() as u64) else {
+                return false;
+            };
+            self.is_free(&(at..at.saturating_add(size)))
+                && self.put_detours(at, size, bytes).is_ok()
+        });
+        if reused {
+            return Ok(());
+        }
+        let before = code.to_vec();
         let Some(plan) = rewrite::plan(code, range.start) else {
+            codes.keep(before, code, range.start, range.start, &[]);
             return Ok(());
         };
         let size = pages(plan.room() as u64)?;
         let at = self.find_near(range, size)?;
-        let detours = self.map(Some(at), size, Rights::WRITE)?;
-        let bytes = plan.apply(code, detours).ok_or(Errno::NOEXEC)?;
-        // SAFETY: `room` is at least the size of what `apply` returns.
-        unsafe {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), detours as *mut u8, bytes.len());
-        }
-        let all = detours..detours + size;
-        set_rights(&all, Rights(5))?;
-        if let Some(region) = self.regions.get_mut(&detours) {
+        let bytes = plan.apply(code, at).ok_or(Errno::NOEXEC)?;
+        // Half of the room is usually too much, but the end has to be the same when reused.
+        let size = pages(bytes.len().max(1) as u64)?;
+        self.put_detours(at, size, &bytes)?;
+        codes.keep(before, code, range.start, at, &bytes);
+        Ok(())
+    }
+
+    fn put_detours(&mut self, at: u64, size: u64, bytes: &[u8]) -> Result<(), Errno> {
+        self.map(Some(at), size, Rights::WRITE)?;
+        self.put(at, bytes)?;
+        set_rights(&(at..at + size), Rights(5))?;
+        if let Some(region) = self.regions.get_mut(&at) {
             region.rights = Rights(5);
         }
         // SAFETY: only takes addresses.
         unsafe {
-            FlushInstructionCache(GetCurrentProcess(), detours as *const c_void, size as usize)
-        };
+            FlushInstructionCache(GetCurrentProcess(), at as *const c_void, size as usize);
+        }
         Ok(())
     }
 

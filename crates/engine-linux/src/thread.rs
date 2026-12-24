@@ -35,7 +35,6 @@ pub struct Block {
     pointer: u64,
     /// Not 0 when the program has ended.
     leaving: u64,
-    code: i32,
 }
 
 /// The registers of the program.
@@ -62,9 +61,13 @@ pub struct Registers {
 
 impl Block {
     /// Ends the program when the current system call is over.
-    pub fn leave(&mut self, code: i32) {
+    pub fn leave(&mut self) {
         self.leaving = 1;
-        self.code = code;
+    }
+
+    /// Whether the program has ended.
+    pub fn is_leaving(&self) -> bool {
+        self.leaving != 0
     }
 
     /// Sets the address of what belongs to the thread. It takes effect on going back.
@@ -346,33 +349,37 @@ unsafe extern "C" fn leave() {
     )
 }
 
-/// Runs the program from `entry` on `stack`, and returns its exit code.
-pub fn run(entry: u64, stack: u64) -> Result<i32, String> {
+/// Runs a program from the given registers, until it ends.
+pub fn run(registers: Registers, pointer: u64) -> Result<(), String> {
     let mut block = Box::new(Block {
         vectors: [0; _],
         low_vectors: [[0; 16]; 6],
         enter,
-        registers: Registers {
-            rcx: entry,
-            rsp: stack,
-            ..Registers::default()
-        },
+        registers,
         host_stack: 0,
         pointer: 0,
         leaving: 0,
-        code: 0,
     });
+    block.set_pointer(pointer);
     let place = &raw mut *block;
     // SAFETY: the slot is ours, and the block outlives the program, whose code is loaded.
     unsafe {
         if TlsSetValue(slots().block, place.cast()) == 0 {
             return Err("the state of the thread could not be set".into());
         }
+        asm!("wrfsbase {}", in(reg) pointer);
         start(place);
         TlsSetValue(slots().block, std::ptr::null());
         asm!("wrfsbase {}", in(reg) 0_u64);
     }
-    Ok(block.code)
+    Ok(())
+}
+
+/// The slots, which have to be the same in all the processes of a container, as they are in the
+/// code of the programs.
+pub fn slot_numbers() -> (u32, u32) {
+    let slots = slots();
+    (slots.block, slots.pointer)
 }
 
 /// Deals with the exceptions of the program that are not its fault.

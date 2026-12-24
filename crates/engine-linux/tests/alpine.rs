@@ -4,15 +4,10 @@
 use std::fs::File;
 use std::process::{Command, ExitCode};
 
-use silobox_engine_linux::{Program, Tree, run};
+use silobox_engine_linux::{Program, Tree, WORKER, run, worker};
 
-/// Each program runs in a process of its own: this same one, started again.
+/// Each container needs a process of its own: this same one, started again.
 fn guest(path: &str, arguments: Vec<String>) -> Result<i32, String> {
-    let file = File::open(path).map_err(|e| e.to_string())?;
-    let mut tree = Tree::default();
-    tree.add_tar(flate2::read::GzDecoder::new(file))
-        .map_err(|e| e.to_string())?;
-    tree.add_devices()?;
     let program = Program {
         path: arguments.first().cloned().unwrap_or_default(),
         arguments,
@@ -21,12 +16,26 @@ fn guest(path: &str, arguments: Vec<String>) -> Result<i32, String> {
             "HOME=/root".into(),
         ],
     };
-    run(tree, &program)
+    let fill = |tree: &mut Tree| {
+        let file = File::open(path).map_err(|e| e.to_string())?;
+        tree.add_tar(flate2::read::GzDecoder::new(file))
+            .map_err(|e| e.to_string())?;
+        tree.add_devices()
+    };
+    run(fill, &program)
 }
 
 fn main() -> ExitCode {
     let mut arguments = std::env::args().skip(1);
-    if arguments.next().as_deref() == Some("guest") {
+    let first = arguments.next();
+    if first.as_deref() == Some(WORKER) {
+        let arguments: Vec<_> = arguments.collect();
+        if let Err(error) = worker(&arguments) {
+            eprintln!("silobox: {error}");
+        }
+        return ExitCode::FAILURE;
+    }
+    if first.as_deref() == Some("guest") {
         let path = arguments.next().unwrap_or_default();
         return match guest(&path, arguments.collect()) {
             Ok(code) => ExitCode::from(code as u8),
@@ -65,6 +74,85 @@ fn main() -> ExitCode {
             0,
             "20000\n",
         ),
+        (
+            &[
+                "/bin/sh",
+                "-c",
+                "/bin/true; echo $?; ls /nothing 2>/dev/null; echo $?",
+            ],
+            0,
+            "0\n1\n",
+        ),
+        (
+            &[
+                "/bin/sh",
+                "-c",
+                "echo c b a | tr ' ' '\\n' | sort | head -2",
+            ],
+            0,
+            "a\nb\n",
+        ),
+        (
+            &[
+                "/bin/sh",
+                "-c",
+                "x=$(echo $(uname) $(cat /etc/alpine-release)); echo \"[$x]\"",
+            ],
+            0,
+            "[Linux 3.22.0]\n",
+        ),
+        (
+            &["/bin/sh", "-c", "(sleep 0.2; exit 5) & wait $!; echo $?"],
+            0,
+            "5\n",
+        ),
+        (
+            &["/bin/sh", "-c", "sleep 100 & kill $!; wait $!; echo $?"],
+            0,
+            "143\n",
+        ),
+        (
+            &[
+                "/bin/sh",
+                "-c",
+                "(while :; do :; done) & kill -9 $!; wait $!; echo $?",
+            ],
+            0,
+            "137\n",
+        ),
+        (
+            &[
+                "/bin/sh",
+                "-c",
+                "trap 'echo got it' USR1; kill -USR1 $$; echo after",
+            ],
+            0,
+            "got it\nafter\n",
+        ),
+        (
+            &["/bin/sh", "-c", "yes | head -1; seq 100000 | wc -l"],
+            0,
+            "y\n100000\n",
+        ),
+        (
+            &[
+                "/bin/sh",
+                "-c",
+                "printf '#!/bin/sh\\necho script $1\\n' > /tmp/s; chmod +x /tmp/s; /tmp/s one",
+            ],
+            0,
+            "script one\n",
+        ),
+        (
+            &[
+                "/bin/sh",
+                "-c",
+                "for i in $(seq 200); do /bin/true || echo bad; done; echo done",
+            ],
+            0,
+            "done\n",
+        ),
+        (&["/nothing"], 127, ""),
     ];
     let me = std::env::current_exe().unwrap_or_default();
     let mut failures = 0;

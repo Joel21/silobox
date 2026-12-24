@@ -1,0 +1,339 @@
+//! Memory that all the processes of a container see at the same address, with the state of the
+//! container in it: what on Linux would be inside the kernel.
+//!
+//! While a thread has the lock, everything it allocates goes there, so the state can use the
+//! collections of the standard library. Nothing allocated without the lock may be put in it.
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::ffi::c_void;
+use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+use windows_sys::Win32::System::Memory::{
+    CreateFileMappingW, FILE_MAP_ALL_ACCESS, MEM_COMMIT, MapViewOfFileEx, PAGE_READWRITE,
+    SEC_RESERVE, VirtualAlloc,
+};
+use windows_sys::Win32::System::Threading::{
+    CreateEventW, INFINITE, SetEvent, WaitForSingleObject,
+};
+
+use crate::kernel::Kernel;
+
+const BASE: usize = 0x2000_0000_0000;
+const SIZE: usize = 16 << 30;
+/// Memory is taken from Windows in pieces of this size at least.
+const STEP: usize = 1 << 20;
+/// Most processes of Windows in a container. The first is the one that starts the others.
+pub const SLOTS: usize = 256;
+
+#[repr(C)]
+struct Shared {
+    /// 0 free, 1 taken, 2 taken and somebody waits.
+    lock: AtomicU32,
+    /// The values of the handles are the same in all the processes, which inherit them.
+    lock_event: HANDLE,
+    events: [HANDLE; SLOTS],
+    /// Where memory never used starts, and the part of it that Windows has given.
+    next: usize,
+    given: usize,
+    /// First free block of each size.
+    free: [usize; 256],
+    kernel: Option<Kernel>,
+}
+
+/// The allocator of every program that uses this engine: the one of the system, but for what is
+/// done with the lock.
+struct Allocator;
+
+#[global_allocator]
+static ALLOCATOR: Allocator = Allocator;
+
+thread_local! {
+    static LOCKED: Cell<bool> = const { Cell::new(false) };
+}
+static READY: AtomicBool = AtomicBool::new(false);
+
+fn shared() -> *mut Shared {
+    BASE as *mut Shared
+}
+
+fn locked() -> bool {
+    LOCKED.try_with(Cell::get).unwrap_or(false)
+}
+
+fn is_shared(address: *mut u8) -> bool {
+    (BASE..BASE + SIZE).contains(&(address as usize))
+}
+
+/// The size that a block really gets, and its place in the list of sizes: four between each power
+/// of two and the next.
+fn class(layout: Layout) -> (usize, usize) {
+    let mut size = layout.size().max(16);
+    if layout.align() > 16 {
+        size = size.max(layout.align()).next_power_of_two();
+    }
+    let top = size.next_power_of_two();
+    let base = top / 2;
+    let step = if top <= 64 { base } else { base / 4 };
+    let steps = (size - base).div_ceil(step);
+    (base + steps * step, base.ilog2() as usize * 4 + steps - 1)
+}
+
+unsafe fn take(layout: Layout) -> *mut u8 {
+    let (size, class) = class(layout);
+    // SAFETY: the caller has the lock.
+    let all = unsafe { &mut *shared() };
+    if class >= all.free.len() {
+        return null_mut();
+    }
+    let block = all.free[class];
+    if block != 0 {
+        // SAFETY: free blocks have the address of the next one at their start.
+        all.free[class] = unsafe { (block as *const usize).read() };
+        return block as *mut u8;
+    }
+    let align = if size.is_power_of_two() {
+        size.min(4096)
+    } else {
+        16
+    };
+    let start = all.next.next_multiple_of(align);
+    let end = start + size;
+    if end > BASE + SIZE {
+        return null_mut();
+    }
+    if end > all.given {
+        let new = (end - all.given).next_multiple_of(STEP);
+        let new = new.min(BASE + SIZE - all.given);
+        // SAFETY: inside the view, in the part not yet given.
+        let ok =
+            unsafe { VirtualAlloc(all.given as *const c_void, new, MEM_COMMIT, PAGE_READWRITE) };
+        if ok.is_null() {
+            return null_mut();
+        }
+        all.given += new;
+    }
+    all.next = end;
+    start as *mut u8
+}
+
+unsafe fn give_back(block: *mut u8, layout: Layout) {
+    let (_, class) = class(layout);
+    // SAFETY: the caller has the lock, and the block has room for an address.
+    unsafe {
+        let all = &mut *shared();
+        block.cast::<usize>().write(all.free[class]);
+        all.free[class] = block as usize;
+    }
+}
+
+// SAFETY: blocks do not overlap, and are as large and aligned as asked: `class` gives the same
+// for the same layout.
+unsafe impl GlobalAlloc for Allocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: what the caller promises, and `locked` says that this thread has the lock.
+        unsafe {
+            if locked() {
+                take(layout)
+            } else {
+                System.alloc(layout)
+            }
+        }
+    }
+
+    unsafe fn dealloc(&self, block: *mut u8, layout: Layout) {
+        // SAFETY: as in `alloc`; the block says where it came from.
+        unsafe {
+            if !is_shared(block) {
+                System.dealloc(block, layout);
+            } else if locked() {
+                give_back(block, layout);
+            } else {
+                lock();
+                give_back(block, layout);
+                unlock();
+            }
+        }
+    }
+
+    unsafe fn realloc(&self, block: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        // SAFETY: as above.
+        unsafe {
+            if !locked() && !is_shared(block) {
+                return System.realloc(block, layout, size);
+            }
+            let new = Layout::from_size_align_unchecked(size, layout.align());
+            if is_shared(block) && class(new) == class(layout) {
+                return block;
+            }
+            let to = self.alloc(new);
+            if !to.is_null() {
+                std::ptr::copy_nonoverlapping(block, to, size.min(layout.size()));
+                self.dealloc(block, layout);
+            }
+            to
+        }
+    }
+}
+
+fn lock() {
+    // SAFETY: the memory is there since `READY`, and lasts as long as the process.
+    let (state, event) = unsafe { (&(*shared()).lock, (*shared()).lock_event) };
+    for _ in 0..2000 {
+        let free = state.compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed);
+        if free.is_ok() {
+            return;
+        }
+        std::hint::spin_loop();
+    }
+    while state.swap(2, Ordering::Acquire) != 0 {
+        // SAFETY: the handle is never closed.
+        unsafe { WaitForSingleObject(event, INFINITE) };
+    }
+}
+
+fn unlock() {
+    // SAFETY: as in `lock`.
+    unsafe {
+        if (*shared()).lock.swap(0, Ordering::Release) == 2 {
+            SetEvent((*shared()).lock_event);
+        }
+    }
+}
+
+/// Wakes whoever waits for the lock, in case the one that was going to have it has been ended.
+pub fn wake_lock() {
+    // SAFETY: as in `lock`.
+    unsafe { SetEvent((*shared()).lock_event) };
+}
+
+/// Does something with the state of the container, while nobody else does.
+pub fn kernel<T>(f: impl FnOnce(&mut Kernel) -> T) -> T {
+    if locked() || !READY.load(Ordering::Acquire) {
+        // A mistake in this engine. Going on would break the state of all the processes.
+        std::process::abort();
+    }
+    lock();
+    LOCKED.set(true);
+    // SAFETY: this thread has the lock.
+    let result = match unsafe { &mut (*shared()).kernel } {
+        Some(kernel) => f(kernel),
+        None => std::process::abort(),
+    };
+    LOCKED.set(false);
+    unlock();
+    result
+}
+
+/// The event of a slot, for its process to stop waiting.
+pub fn event(slot: usize) -> HANDLE {
+    // SAFETY: they do not change after `create`.
+    unsafe { (&raw const (*shared()).events[slot]).read() }
+}
+
+/// Wakes the process of a slot.
+pub fn wake(slot: usize) {
+    // SAFETY: the handle is never closed.
+    unsafe { SetEvent(event(slot)) };
+}
+
+fn map(section: HANDLE) -> Result<(), String> {
+    // SAFETY: at an address that nobody has, or it fails.
+    let view = unsafe {
+        MapViewOfFileEx(
+            section,
+            FILE_MAP_ALL_ACCESS,
+            0,
+            0,
+            SIZE,
+            BASE as *const c_void,
+        )
+    };
+    if view.Value as usize == BASE {
+        Ok(())
+    } else {
+        Err(format!(
+            "the memory of the container cannot be mapped: {}",
+            std::io::Error::last_os_error()
+        ))
+    }
+}
+
+/// Makes the memory of a new container, and returns the handle that its processes need.
+pub fn create() -> Result<HANDLE, String> {
+    let inherit = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: null_mut(),
+        bInheritHandle: 1,
+    };
+    let make = || {
+        // SAFETY: the structure is right and there is no name.
+        let event = unsafe { CreateEventW(&inherit, 0, 0, null()) };
+        if event.is_null() {
+            Err(std::io::Error::last_os_error().to_string())
+        } else {
+            Ok(event)
+        }
+    };
+    // SAFETY: as above.
+    let section = unsafe {
+        CreateFileMappingW(
+            INVALID_HANDLE_VALUE,
+            &inherit,
+            PAGE_READWRITE | SEC_RESERVE,
+            (SIZE >> 32) as u32,
+            SIZE as u32,
+            null(),
+        )
+    };
+    map(section)?;
+    let mut events = [null_mut(); SLOTS];
+    for event in &mut events {
+        *event = make()?;
+    }
+    let lock_event = make()?;
+    // SAFETY: nobody else has the memory yet.
+    unsafe {
+        if VirtualAlloc(BASE as *const c_void, STEP, MEM_COMMIT, PAGE_READWRITE).is_null() {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        shared().write(Shared {
+            lock: AtomicU32::new(0),
+            lock_event,
+            events,
+            next: BASE + size_of::<Shared>(),
+            given: BASE + STEP,
+            free: [0; 256],
+            kernel: Some(Kernel::default()),
+        });
+    }
+    READY.store(true, Ordering::Release);
+    Ok(section)
+}
+
+/// Joins the container that made `section`.
+pub fn join(section: HANDLE) -> Result<(), String> {
+    map(section)?;
+    READY.store(true, Ordering::Release);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocks_are_large_and_aligned_enough() {
+        for size in (0..5000).chain([65_537, 1 << 20, (1 << 20) + 1]) {
+            let (real, place) = class(Layout::from_size_align(size, 8).unwrap());
+            assert!(real >= size && real % 16 == 0 && place < 256, "{size}");
+            let same = class(Layout::from_size_align(real, 8).unwrap());
+            assert_eq!(same, (real, place), "{size}");
+        }
+        let (real, _) = class(Layout::from_size_align(100, 64).unwrap());
+        assert_eq!(real, 128);
+    }
+}

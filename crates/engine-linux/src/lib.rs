@@ -1,27 +1,45 @@
 //! Runs Linux programs in Windows processes, serving their system calls.
 //!
 //! The program's code runs directly on the processor. [`rewrite`] changes its `syscall`
-//! instructions for jumps to [`thread`], which hands them to [`calls`].
+//! instructions for jumps to [`thread`], which hands them to [`calls`]. What on Linux is inside
+//! the kernel is in memory that all the processes of the container [share](shared).
+//!
+//! Making a process in Windows is slow, so there are always some waiting: a `fork` copies its
+//! memory to one of them. When a program ends, its process waits for another.
 
 mod calls;
 mod elf;
 mod errno;
 mod files;
+mod kernel;
 mod memory;
+mod processes;
 mod rewrite;
+mod shared;
+mod signals;
 mod thread;
 mod tree;
 
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::process::{Child, Command, Stdio};
+
+use windows_sys::Win32::Foundation::HANDLE;
+use windows_sys::Win32::System::Threading::{GetCurrentProcessId, INFINITE, WaitForSingleObject};
 
 pub use tree::Tree;
 
 use crate::errno::Errno;
 use crate::files::Files;
+use crate::kernel::{End, Job, Key, Process, SPARE, SUPERVISOR, Slot};
 use crate::memory::Memory;
+use crate::shared::{SLOTS, kernel};
+use crate::signals::Signals;
 
 /// What a system call answers: a number, or an error.
 type Answer = Result<u64, Errno>;
+
+/// First argument of the processes that run programs. Who uses this engine has to call
+/// [`worker`] with the others when it gets it.
+pub const WORKER: &str = "linux-worker";
 
 /// What to run.
 #[derive(Debug, Clone, Default)]
@@ -34,41 +52,191 @@ pub struct Program {
     pub environment: Vec<String>,
 }
 
-/// The state of the only process there is yet.
-struct Process {
-    memory: Memory,
-    files: Files,
-    tree: Tree,
+/// The processes of Windows of a container.
+struct Workers {
+    section: HANDLE,
+    children: Vec<Option<Child>>,
 }
 
-static PROCESS: Mutex<Option<Process>> = Mutex::new(None);
-
-fn process<T>(f: impl FnOnce(&mut Process) -> T) -> T {
-    let mut guard: MutexGuard<_> = PROCESS.lock().unwrap_or_else(PoisonError::into_inner);
-    match guard.as_mut() {
-        Some(process) => f(process),
-        // Programs only run after `run` has put it there.
-        None => std::process::abort(),
-    }
-}
-
-/// Runs a program with `tree` as its files, in this process and thread, and returns its exit
-/// code. Only once per process.
-pub fn run(tree: Tree, program: &Program) -> Result<i32, String> {
-    thread::prepare()?;
-    let memory = Memory::new()?;
-    {
-        let mut process = PROCESS.lock().unwrap_or_else(PoisonError::into_inner);
-        if process.is_some() {
-            return Err("this process has already run a program".into());
+impl Workers {
+    /// Starts as many as needed for some to be waiting, and takes note of those that have ended.
+    fn look_after(&mut self) -> Result<(), String> {
+        for (slot, child) in self.children.iter_mut().enumerate() {
+            let Some(status) = child.as_mut().and_then(|c| c.try_wait().ok().flatten()) else {
+                continue;
+            };
+            *child = None;
+            if kernel(|k| k.slots[slot].process) == 0 {
+                return Err(format!("a process to run programs ended with {status}"));
+            }
+            // Those that end by themselves have found a mistake in this engine.
+            let lost = kernel(|k| {
+                k.slots[slot] = Slot::default();
+                k.idle.retain(|&s| s != slot);
+                k.processes
+                    .iter()
+                    .find(|(_, p)| p.slot == slot && p.ended.is_none())
+                    .map(|(&number, _)| number)
+            });
+            if let Some(number) = lost {
+                eprintln!("silobox: process {number} was lost ({status})");
+                kernel(|k| k.end(number, End::Signal(11)));
+            }
         }
-        *process = Some(Process {
-            memory,
-            files: Files::new(),
-            tree,
-        });
+        loop {
+            let enough = kernel(|k| k.idle.len() + k.starting >= SPARE);
+            let free = (1..SLOTS).find(|&s| self.children[s].is_none());
+            let (false, Some(slot)) = (enough, free) else {
+                return Ok(());
+            };
+            let me = std::env::current_exe().map_err(|e| e.to_string())?;
+            let child = Command::new(me)
+                .arg(WORKER)
+                .arg((self.section as usize).to_string())
+                .arg(slot.to_string())
+                .stdin(Stdio::inherit())
+                .spawn()
+                .map_err(|e| format!("a process cannot be started: {e}"))?;
+            self.children[slot] = Some(child);
+            kernel(|k| k.starting += 1);
+        }
     }
-    let start = process(|p| elf::load(&mut p.memory, &p.tree, program))
-        .map_err(|e| format!("{}: {e:?}", program.path))?;
-    thread::run(start.entry, start.stack)
+}
+
+impl Drop for Workers {
+    fn drop(&mut self) {
+        for child in self.children.iter_mut().flatten() {
+            let _ = child.kill();
+        }
+        for child in self.children.iter_mut().flatten() {
+            let _ = child.wait();
+        }
+    }
+}
+
+/// Runs a program and the ones that it starts, and returns its exit code. `fill` puts the files.
+/// Only once per process.
+pub fn run(
+    fill: impl FnOnce(&mut Tree) -> Result<(), String>,
+    program: &Program,
+) -> Result<i32, String> {
+    thread::prepare()?;
+    let low = memory::reserve()?;
+    let section = shared::create()?;
+    kernel(|k| {
+        k.slots.resize_with(SLOTS, Slot::default);
+        k.thread_slots = thread::slot_numbers();
+        fill(&mut k.tree)
+    })?;
+    let mut workers = Workers {
+        section,
+        children: (0..SLOTS).map(|_| None).collect(),
+    };
+    // The first process takes the first that is ready.
+    let mut started = false;
+    loop {
+        workers.look_after()?;
+        let ended = kernel(|k| {
+            if !started && let Some(slot) = k.take_idle() {
+                started = true;
+                let first = Process {
+                    memory: Memory::new(low),
+                    files: Files::new(),
+                    signals: Signals::default(),
+                    parent: 0,
+                    group: 1,
+                    session: 1,
+                    slot,
+                    waits: Vec::new(),
+                    ended: None,
+                };
+                let number = k.add(first);
+                let job = Job::Exec {
+                    path: program.path.clone(),
+                    arguments: program.arguments.clone(),
+                    environment: program.environment.clone(),
+                };
+                k.slots[slot].job = Some((number, job));
+                shared::wake(slot);
+            }
+            k.processes.get(&1).and_then(|p| p.ended)
+        });
+        match ended {
+            Some(End::Code(code)) => return Ok(i32::from(code)),
+            Some(End::Signal(signal)) => return Ok(128 + signal as i32),
+            None => {}
+        }
+        // From time to time, to see those that ended without saying.
+        // SAFETY: the handle is never closed.
+        unsafe { WaitForSingleObject(shared::event(SUPERVISOR), 50) };
+    }
+}
+
+/// Runs programs of the container that started this process, until it is ended. The arguments
+/// are the ones after [`WORKER`].
+pub fn worker(arguments: &[String]) -> Result<(), String> {
+    let number = |i: usize| {
+        let argument = arguments.get(i).and_then(|a| a.parse::<usize>().ok());
+        argument.ok_or("wrong arguments")
+    };
+    let (section, slot) = (number(0)? as HANDLE, number(1)?);
+    thread::prepare()?;
+    memory::reserve()?;
+    shared::join(section)?;
+    processes::set_slot(slot);
+    // SAFETY: takes no arguments.
+    let process = unsafe { GetCurrentProcessId() };
+    if kernel(|k| k.thread_slots) != thread::slot_numbers() {
+        return Err("Windows has not started two processes in the same way".into());
+    }
+    kernel(|k| {
+        k.starting = k.starting.saturating_sub(1);
+        k.slots[slot].process = process;
+    });
+    loop {
+        let job = kernel(|k| {
+            let job = k.slots[slot].job.take();
+            if job.is_none() && !k.idle.contains(&slot) {
+                k.idle.push(slot);
+                k.wake(&[Key::Worker]);
+                shared::wake(SUPERVISOR);
+            }
+            job
+        });
+        let Some((number, job)) = job else {
+            // SAFETY: the handle is never closed.
+            unsafe { WaitForSingleObject(shared::event(slot), INFINITE) };
+            continue;
+        };
+        processes::set_current(number);
+        match job {
+            Job::Exec {
+                path,
+                arguments,
+                environment,
+            } => match processes::exec(&path, &arguments, &environment) {
+                Ok(registers) => thread::run(registers, 0)?,
+                Err(error) => {
+                    eprintln!("silobox: {path}: {error:?}");
+                    let code = if error == Errno::NOENT { 127 } else { 126 };
+                    kernel(|k| k.end(number, End::Code(code)));
+                }
+            },
+            Job::Go {
+                registers,
+                pointer,
+                traps,
+            } => {
+                rewrite::set_traps(&traps);
+                thread::run((*registers).clone(), pointer)?;
+            }
+        }
+        // Whoever waits for the process already knows. Now this one gets ready for the next.
+        if let Some(mut memory) = kernel(|k| k.slots[slot].left.take()) {
+            memory
+                .clear()
+                .map_err(|_| "the memory of a program cannot be taken back")?;
+        }
+        rewrite::set_traps(&[]);
+    }
 }

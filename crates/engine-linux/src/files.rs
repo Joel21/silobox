@@ -1,6 +1,7 @@
 //! What the program has open.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::rc::Rc;
 
 use windows_sys::Win32::Foundation::{ERROR_BROKEN_PIPE, GetLastError};
@@ -13,6 +14,7 @@ use windows_sys::Win32::System::Console::{
 };
 
 use crate::errno::Errno;
+use crate::kernel::Key;
 use crate::tree::{Device, Id, Kind, ROOT, Tree, now};
 
 /// Most descriptors at once, as `ulimit -n` tells.
@@ -32,6 +34,8 @@ pub const EXCLUSIVE: u32 = 0o200;
 pub const TRUNCATE: u32 = 0o1000;
 /// Always write at the end.
 pub const APPEND: u32 = 0o2000;
+/// Fail instead of waiting.
+pub const NO_WAIT: u32 = 0o4000;
 /// Fail if it is not a directory.
 pub const DIRECTORY: u32 = 0o200_000;
 /// Fail if it is a link.
@@ -40,12 +44,32 @@ pub const NO_FOLLOW: u32 = 0o400_000;
 pub const CLOSE_ON_EXEC: u32 = 0o2_000_000;
 
 /// What an open file leads to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum What {
     /// One of the three that silobox was started with.
     Standard(STD_HANDLE),
     /// Something in the tree.
     Node(Id),
+    /// The end of a pipe to read.
+    Reader(Rc<RefCell<Pipe>>),
+    /// The end of a pipe to write.
+    Writer(Rc<RefCell<Pipe>>),
+}
+
+/// A pipe.
+#[derive(Debug)]
+pub struct Pipe {
+    data: VecDeque<u8>,
+    readers: usize,
+    writers: usize,
+}
+
+/// With this much in a pipe, whoever writes waits.
+const PIPE_SIZE: usize = 64 << 10;
+
+/// What tells a pipe from the others.
+fn key(pipe: &Rc<RefCell<Pipe>>) -> Key {
+    Key::Pipe(Rc::as_ptr(pipe) as usize)
 }
 
 /// An open file. Copies of a descriptor share it, and with it the position.
@@ -67,17 +91,20 @@ struct Descriptor {
 }
 
 /// What the program has open, and where it is.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Files {
     table: Vec<Option<Descriptor>>,
     /// The current directory.
     pub current: Id,
     /// Permissions that new files do not get.
     pub mask: u32,
+    /// What the last call has changed, for those who wait for it.
+    pub wakes: Vec<Key>,
+    /// What the last call has to wait for.
+    pub waits: Vec<Key>,
+    /// Whether the process that made this one waits for it to run another program.
+    pub holds_parent: bool,
 }
-
-// SAFETY: it is only used under the lock of the process, and no `Rc` leaves it.
-unsafe impl Send for Files {}
 
 /// Fills `buffer` with random bytes.
 pub fn random(buffer: &mut [u8]) -> Result<(), Errno> {
@@ -120,6 +147,9 @@ impl Files {
             ],
             current: ROOT,
             mask: 0o022,
+            wakes: Vec::new(),
+            waits: Vec::new(),
+            holds_parent: true,
         }
     }
 
@@ -131,14 +161,14 @@ impl Files {
 
     /// Where a descriptor leads.
     pub fn what(&self, number: u64) -> Result<What, Errno> {
-        Ok(self.descriptor(number)?.open.borrow().what)
+        Ok(self.descriptor(number)?.open.borrow().what.clone())
     }
 
     /// The node of a descriptor, which has to have one.
     pub fn node(&self, number: u64) -> Result<Id, Errno> {
         match self.what(number)? {
             What::Node(id) => Ok(id),
-            What::Standard(_) => Err(Errno::INVAL),
+            _ => Err(Errno::INVAL),
         }
     }
 
@@ -149,7 +179,7 @@ impl Files {
 
     /// Changes what can be changed of how it was opened.
     pub fn set_flags(&mut self, number: u64, flags: u32) -> Result<(), Errno> {
-        const CAN: u32 = APPEND | 0o4000;
+        const CAN: u32 = APPEND | NO_WAIT;
         let mut open = self.descriptor(number)?.open.borrow_mut();
         open.flags = open.flags & !CAN | flags & CAN;
         Ok(())
@@ -241,11 +271,89 @@ impl Files {
         self.descriptor(number)?;
         if let Some(descriptor) = self.table[number as u32 as usize].take()
             && let Some(open) = Rc::into_inner(descriptor.open)
-            && let What::Node(id) = open.into_inner().what
         {
-            tree.release(id);
+            match open.into_inner().what {
+                What::Standard(_) => {}
+                What::Node(id) => tree.release(id),
+                What::Reader(pipe) => {
+                    pipe.borrow_mut().readers -= 1;
+                    self.wakes.push(key(&pipe));
+                }
+                What::Writer(pipe) => {
+                    pipe.borrow_mut().writers -= 1;
+                    self.wakes.push(key(&pipe));
+                }
+            }
         }
         Ok(())
+    }
+
+    /// What a child has.
+    pub fn fork(&self) -> Self {
+        Self {
+            holds_parent: true,
+            ..self.clone()
+        }
+    }
+
+    /// Closes everything.
+    pub fn close_all(&mut self, tree: &mut Tree) {
+        for number in 0..self.table.len() {
+            let _ = self.close(tree, number as u64);
+        }
+    }
+
+    /// Closes what the next program is not to have.
+    pub fn exec(&mut self, tree: &mut Tree) {
+        self.holds_parent = false;
+        for number in 0..self.table.len() {
+            if self.table[number].as_ref().is_some_and(|d| d.close_on_exec) {
+                let _ = self.close(tree, number as u64);
+            }
+        }
+    }
+
+    /// Makes a pipe, and returns its two ends.
+    pub fn pipe(&mut self, tree: &mut Tree, flags: u32) -> Result<(u64, u64), Errno> {
+        let pipe = Rc::new(RefCell::new(Pipe {
+            data: VecDeque::new(),
+            readers: 1,
+            writers: 1,
+        }));
+        let close_on_exec = flags & CLOSE_ON_EXEC != 0;
+        let end = |what, way| Descriptor {
+            open: Rc::new(RefCell::new(Open {
+                what,
+                flags: way | flags & NO_WAIT,
+                offset: 0,
+                listing: Vec::new(),
+            })),
+            close_on_exec,
+        };
+        let reader = self.put(0, end(What::Reader(pipe.clone()), 0))?;
+        match self.put(0, end(What::Writer(pipe), WRITE_ONLY)) {
+            Ok(writer) => Ok((reader, writer)),
+            Err(error) => {
+                self.close(tree, reader)?;
+                Err(error)
+            }
+        }
+    }
+
+    /// Whether reading and writing would not have to wait, and whether the other end is closed.
+    pub fn ready(&self, number: u64) -> Result<(bool, bool, bool, Option<Key>), Errno> {
+        Ok(match self.what(number)? {
+            What::Standard(_) | What::Node(_) => (true, true, false, None),
+            What::Reader(pipe) => {
+                let p = pipe.borrow();
+                (!p.data.is_empty(), false, p.writers == 0, Some(key(&pipe)))
+            }
+            What::Writer(pipe) => {
+                let p = pipe.borrow();
+                let room = p.data.len() < PIPE_SIZE;
+                (false, room, p.readers == 0, Some(key(&pipe)))
+            }
+        })
     }
 
     /// Another descriptor for the same, the first free from `lowest`.
@@ -284,20 +392,43 @@ impl Files {
 
     /// Reads at `at`, or where the file goes, which then moves on.
     pub fn read(
-        &self,
+        &mut self,
         tree: &Tree,
         number: u64,
         buffer: &mut [u8],
         at: Option<u64>,
     ) -> Result<u64, Errno> {
-        let mut open = self.descriptor(number)?.open.borrow_mut();
+        let open = self.descriptor(number)?.open.clone();
+        let mut open = open.borrow_mut();
         if open.flags & 3 == WRITE_ONLY {
             return Err(Errno::BADF);
         }
-        let id = match open.what {
-            What::Standard(_) if at.is_some() => return Err(Errno::SPIPE),
-            What::Standard(which) => return read_standard(which, buffer),
-            What::Node(id) => id,
+        let id = match &open.what {
+            What::Node(id) => *id,
+            _ if at.is_some() => return Err(Errno::SPIPE),
+            What::Standard(_) => return Err(Errno::OUTSIDE),
+            What::Writer(_) => return Err(Errno::BADF),
+            What::Reader(pipe) => {
+                let mut p = pipe.borrow_mut();
+                if p.data.is_empty() && !buffer.is_empty() && p.writers > 0 {
+                    if open.flags & NO_WAIT != 0 {
+                        return Err(Errno::AGAIN);
+                    }
+                    self.waits.push(key(pipe));
+                    return Err(Errno::WAIT);
+                }
+                let was_full = p.data.len() >= PIPE_SIZE;
+                let size = p.data.len().min(buffer.len());
+                let (first, second) = p.data.as_slices();
+                let cut = size.min(first.len());
+                buffer[..cut].copy_from_slice(&first[..cut]);
+                buffer[cut..size].copy_from_slice(&second[..size - cut]);
+                p.data.drain(..size);
+                if was_full {
+                    self.wakes.push(key(pipe));
+                }
+                return Ok(size as u64);
+            }
         };
         match &tree.node(id).kind {
             Kind::File(contents) => {
@@ -326,20 +457,39 @@ impl Files {
 
     /// Writes at `at`, or where the file goes, which then moves on.
     pub fn write(
-        &self,
+        &mut self,
         tree: &mut Tree,
         number: u64,
         bytes: &[u8],
         at: Option<u64>,
     ) -> Result<u64, Errno> {
-        let mut open = self.descriptor(number)?.open.borrow_mut();
+        let open = self.descriptor(number)?.open.clone();
+        let mut open = open.borrow_mut();
         if open.flags & 3 == 0 {
             return Err(Errno::BADF);
         }
-        let id = match open.what {
-            What::Standard(_) if at.is_some() => return Err(Errno::SPIPE),
-            What::Standard(which) => return write_standard(which, bytes),
-            What::Node(id) => id,
+        let id = match &open.what {
+            What::Node(id) => *id,
+            _ if at.is_some() => return Err(Errno::SPIPE),
+            What::Standard(_) => return Err(Errno::OUTSIDE),
+            What::Reader(_) => return Err(Errno::BADF),
+            What::Writer(pipe) => {
+                let mut p = pipe.borrow_mut();
+                if p.readers == 0 {
+                    return Err(Errno::PIPE);
+                }
+                if p.data.len() >= PIPE_SIZE {
+                    if open.flags & NO_WAIT != 0 {
+                        return Err(Errno::AGAIN);
+                    }
+                    self.waits.push(key(pipe));
+                    return Err(Errno::WAIT);
+                }
+                // All of it, even if it is more than the size: a part would surprise programs.
+                p.data.extend(bytes);
+                self.wakes.push(key(pipe));
+                return Ok(bytes.len() as u64);
+            }
         };
         let node = tree.node_mut(id);
         let Kind::File(contents) = &mut node.kind else {
@@ -449,7 +599,8 @@ pub fn resize(tree: &mut Tree, id: Id, size: u64) -> Result<(), Errno> {
     }
 }
 
-fn read_standard(which: STD_HANDLE, buffer: &mut [u8]) -> Result<u64, Errno> {
+/// Reads from what silobox was started with. It may wait: not to be called with the lock.
+pub fn read_standard(which: STD_HANDLE, buffer: &mut [u8]) -> Result<u64, Errno> {
     let size = u32::try_from(buffer.len()).unwrap_or(1 << 30);
     let mut done = 0;
     // SAFETY: the buffer has at least the size it says, and nothing is left going on.
@@ -470,7 +621,8 @@ fn read_standard(which: STD_HANDLE, buffer: &mut [u8]) -> Result<u64, Errno> {
     }
 }
 
-fn write_standard(which: STD_HANDLE, bytes: &[u8]) -> Result<u64, Errno> {
+/// Writes to what silobox was started with, also without the lock.
+pub fn write_standard(which: STD_HANDLE, bytes: &[u8]) -> Result<u64, Errno> {
     let size = u32::try_from(bytes.len()).unwrap_or(1 << 30);
     let mut done = 0;
     // SAFETY: as in `read_standard`.
