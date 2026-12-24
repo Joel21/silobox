@@ -106,6 +106,7 @@ impl System {
         host_name: &str,
         scratch: &Scratch,
         connection: Option<&Connection>,
+        folders: &[Folder],
     ) -> Result<Self, Error> {
         let configuration = configuration(
             host_name,
@@ -114,6 +115,7 @@ impl System {
                 .parents()
                 .map(|(id, path)| json!({"Id": id, "Path": path})),
             connection.map(Connection::namespace),
+            folders,
         );
         let mut handle: Handle = null_mut();
         let operation = Operation::new()?;
@@ -236,6 +238,7 @@ fn configuration(
     volume: &str,
     layers: impl Iterator<Item = serde_json::Value>,
     namespace: Option<String>,
+    folders: &[Folder],
 ) -> String {
     let mut document = json!({
         "SchemaVersion": {"Major": 2, "Minor": 1},
@@ -256,7 +259,22 @@ fn configuration(
             "AllowUnqualifiedDnsQuery": true,
         });
     }
+    if !folders.is_empty() {
+        document["Container"]["MappedDirectories"] = json!(folders);
+    }
     document.to_string()
+}
+
+/// A folder of the host that the container sees.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Folder {
+    /// The folder, as an absolute path.
+    pub host_path: String,
+    /// Where it is seen, as an absolute path.
+    pub container_path: String,
+    /// Whether the container can only read it.
+    pub read_only: bool,
 }
 
 /// What to run in a container.
@@ -353,10 +371,25 @@ mod tests {
     #[test]
     fn the_volume_always_ends_in_one_backslash() {
         for volume in [r"\\?\Volume{x}", r"\\?\Volume{x}\"] {
-            let text = configuration("h", volume, std::iter::empty(), None);
+            let text = configuration("h", volume, std::iter::empty(), None, &[]);
             let json: serde_json::Value = serde_json::from_str(&text).unwrap();
             assert_eq!(json["Container"]["Storage"]["Path"], r"\\?\Volume{x}\");
         }
+    }
+
+    #[test]
+    fn folders_are_mapped() {
+        let folder = Folder {
+            host_path: r"D:\data".into(),
+            container_path: r"C:\data".into(),
+            read_only: true,
+        };
+        let text = configuration("h", "v", std::iter::empty(), None, &[folder]);
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let mapped = &json["Container"]["MappedDirectories"][0];
+        assert_eq!(mapped["HostPath"], r"D:\data");
+        assert_eq!(mapped["ContainerPath"], r"C:\data");
+        assert_eq!(mapped["ReadOnly"], true);
     }
 
     #[test]

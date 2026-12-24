@@ -4,7 +4,7 @@ mod container;
 
 use std::process::ExitCode;
 
-use silobox_engine_windows::{Port, Protocol};
+use silobox_engine_windows::{Folder, Port, Protocol};
 use silobox_host::{Host, Verdict, checks};
 use silobox_oci::Reference;
 
@@ -24,6 +24,8 @@ Commands:
              -i                     Pass input on
              -p HOST:CONTAINER      Publish a TCP port on every address of this
                                     computer; add /udp for UDP
+             -v FOLDER:PATH         Share a folder with the container, which sees
+                                    it at PATH; add :ro to make it read-only
              --network nat|none     Connect it through this computer (default),
                                     or not at all
   pull IMAGE
@@ -102,6 +104,7 @@ fn parse_run(args: &[String]) -> Result<(RunOptions, &str, &[String]), String> {
                 rest = tail;
             }
             "-p" => options.ports.push(parse_port(value()?)?),
+            "-v" => options.folders.push(parse_folder(value()?)?),
             "--network" => {
                 options.network = match value()? {
                     "nat" => true,
@@ -117,6 +120,36 @@ fn parse_run(args: &[String]) -> Result<(RunOptions, &str, &[String]), String> {
         }
     }
     Err("run needs an image".into())
+}
+
+/// Reads `FOLDER:PATH`, with `:ro` after it to make it read-only.
+fn parse_folder(text: &str) -> Result<Folder, String> {
+    let (paths, read_only) = match text.strip_suffix(":ro") {
+        Some(paths) => (paths, true),
+        None => (text.strip_suffix(":rw").unwrap_or(text), false),
+    };
+    // The container's path starts at the last drive letter, so the colon before it separates.
+    let (host, container) = paths
+        .rfind(r":\")
+        .and_then(|colon| colon.checked_sub(2))
+        .filter(|&separator| paths.as_bytes()[separator] == b':')
+        .map(|separator| (&paths[..separator], &paths[separator + 1..]))
+        .filter(|(host, container)| {
+            !host.is_empty() && container.as_bytes()[0].is_ascii_alphabetic() && container.len() > 3
+        })
+        .ok_or_else(|| format!(r"not FOLDER:C:\PATH: {text}"))?;
+    let host = std::path::absolute(host).map_err(|e| format!("{host}: {e}"))?;
+    if !host.is_dir() {
+        return Err(format!("{}: not a folder", host.display()));
+    }
+    Ok(Folder {
+        host_path: host
+            .to_str()
+            .ok_or("the folder's name is not valid Unicode")?
+            .into(),
+        container_path: container.into(),
+        read_only,
+    })
 }
 
 /// Reads `HOST:CONTAINER`, with `/tcp` or `/udp` after it.
@@ -173,6 +206,27 @@ mod tests {
         assert_eq!(options.ports.len(), 2);
         assert_eq!(options.ports[1].protocol, Protocol::Udp);
         assert_eq!((image, arguments), ("image", &line[6..]));
+    }
+
+    #[test]
+    fn folders_are_split_at_the_right_colon() {
+        let folder = parse_folder(r"C:\Windows:C:\data:ro").unwrap();
+        assert_eq!(folder.host_path, r"C:\Windows");
+        assert_eq!(folder.container_path, r"C:\data");
+        assert!(folder.read_only);
+        // Relative to the current directory.
+        let folder = parse_folder(r"src:D:\a\b").unwrap();
+        assert!(folder.host_path.ends_with(r"\src") && !folder.read_only);
+        for bad in [
+            r"C:\Windows",
+            r"C:\Windows:data",
+            r"C:\Windows:C:\",
+            r":C:\data",
+            r"C:\no such folder:C:\data",
+            "",
+        ] {
+            assert!(parse_folder(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

@@ -13,7 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use flate2::read::GzDecoder;
 use silobox_engine_windows::{
-    Connection, Exit, Port, Process, ProcessSpec, Scratch, System, catch_interrupts,
+    Connection, Exit, Folder, Port, Process, ProcessSpec, Scratch, System, catch_interrupts,
     create_private_dir, destroy_layer, discard_abandoned, discard_connection,
     enable_layer_privileges, import, interrupted, keep_console_private, mark,
 };
@@ -31,6 +31,8 @@ pub struct RunOptions {
     pub network: bool,
     /// Ports to publish.
     pub ports: Vec<Port>,
+    /// Folders of the host to share with it.
+    pub folders: Vec<Folder>,
 }
 
 impl Default for RunOptions {
@@ -39,6 +41,7 @@ impl Default for RunOptions {
             interactive: false,
             network: true,
             ports: Vec::new(),
+            folders: Vec::new(),
         }
     }
 }
@@ -199,7 +202,13 @@ impl Home {
         } else {
             None
         };
-        let system = System::create(&id, &id[..12], &scratch, connection.as_ref())?;
+        let system = System::create(
+            &id,
+            &id[..12],
+            &scratch,
+            connection.as_ref(),
+            &options.folders,
+        )?;
         thread::scope(|scope| {
             let attached = connection.as_ref().map(|c| scope.spawn(|| c.attach()));
             system.start()?;

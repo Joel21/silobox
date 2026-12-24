@@ -12,7 +12,7 @@ mod storage;
 mod timing;
 mod win;
 
-pub use compute::{Console, Exit, Process, ProcessSpec, System};
+pub use compute::{Console, Exit, Folder, Process, ProcessSpec, System};
 pub use interrupt::{catch_interrupts, interrupted};
 pub use layer::import;
 pub use network::{Connection, Port, Protocol, discard_connection};
