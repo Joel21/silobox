@@ -28,6 +28,8 @@ const SIZE: usize = 16 << 30;
 const STEP: usize = 1 << 20;
 /// Most processes of Windows in a container. The first is the one that starts the others.
 pub const SLOTS: usize = 256;
+/// Most threads that can wait at once. The first events are the ones of the slots.
+pub const EVENTS: usize = 4096;
 
 #[repr(C)]
 struct Shared {
@@ -35,7 +37,7 @@ struct Shared {
     lock: AtomicU32,
     /// The values of the handles are the same in all the processes, which inherit them.
     lock_event: HANDLE,
-    events: [HANDLE; SLOTS],
+    events: [HANDLE; EVENTS],
     /// Where memory never used starts, and the part of it that Windows has given.
     next: usize,
     given: usize,
@@ -228,13 +230,13 @@ pub fn kernel<T>(f: impl FnOnce(&mut Kernel) -> T) -> T {
     result
 }
 
-/// The event of a slot, for its process to stop waiting.
+/// An event, for a thread to stop waiting.
 pub fn event(slot: usize) -> HANDLE {
     // SAFETY: they do not change after `create`.
     unsafe { (&raw const (*shared()).events[slot]).read() }
 }
 
-/// Wakes the process of a slot.
+/// Wakes the thread of an event.
 pub fn wake(slot: usize) {
     // SAFETY: the handle is never closed.
     unsafe { SetEvent(event(slot)) };
@@ -290,7 +292,7 @@ pub fn create() -> Result<HANDLE, String> {
         )
     };
     map(section)?;
-    let mut events = [null_mut(); SLOTS];
+    let mut events = [null_mut(); EVENTS];
     for event in &mut events {
         *event = make()?;
     }

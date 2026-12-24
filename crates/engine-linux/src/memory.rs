@@ -22,7 +22,7 @@ use crate::rewrite::{self, Codes};
 /// Size of a page.
 pub const PAGE: u64 = 4096;
 /// The large range. Always the same, for the processes of a container to agree.
-const HIGH: Range<u64> = 0x1000_0000_0000..0x1040_0000_0000;
+const HIGH: Range<u64> = 0x1000_0000_0000..0x1800_0000_0000;
 /// Where programs that cannot be moved go. Windows keeps a page of its own at 0x7ffe0000.
 const LOW: Range<u64> = 0x40_0000..0x7000_0000;
 
@@ -55,6 +55,18 @@ impl Rights {
 struct Region {
     end: u64,
     rights: Rights,
+    /// What it has besides what the program put.
+    kind: Contents,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Contents {
+    /// Zeros at first.
+    Nothing,
+    /// Part of a file.
+    File,
+    /// Code of this engine.
+    Detours,
 }
 
 /// The address space.
@@ -188,6 +200,11 @@ impl Part {
         }
         Ok(())
     }
+}
+
+/// Whether an address is where programs are.
+pub fn is_of_program(address: u64) -> bool {
+    HIGH.contains(&address) || LOW.contains(&address)
 }
 
 impl Memory {
@@ -336,9 +353,74 @@ impl Memory {
             Region {
                 end: range.end,
                 rights,
+                kind: Contents::Nothing,
             },
         );
         Ok(start)
+    }
+
+    /// Whether an address is in the code that this engine adds to the program.
+    pub fn is_detour(&self, address: u64) -> bool {
+        self.overlapping(&(address..address + 1))
+            .any(|(_, r)| r.kind == Contents::Detours)
+    }
+
+    /// Makes memory be zeros again, where it was so at first.
+    pub fn renew(&mut self, range: Range<u64>) -> Result<(), Errno> {
+        self.check(&range)?;
+        for (start, region) in self.overlapping(&range) {
+            let part = start.max(range.start)..region.end.min(range.end);
+            if region.kind != Contents::Nothing || region.rights == Rights::NONE {
+                continue;
+            }
+            // SAFETY: the program has said that it does not need what is there.
+            windows(unsafe {
+                VirtualFree(part.start as *mut c_void, length(&part), MEM_DECOMMIT) != 0
+            })?;
+            commit(&part, region.rights)?;
+        }
+        Ok(())
+    }
+
+    /// Changes the size of a piece of memory, in its place or in another.
+    pub fn resize(&mut self, at: u64, old: u64, new: u64, may_move: bool) -> Result<u64, Errno> {
+        let (old, new) = (pages(old)?, pages(new)?);
+        if !at.is_multiple_of(PAGE) || new == 0 || old == 0 {
+            return Err(Errno::INVAL);
+        }
+        let range = at..at.checked_add(old).ok_or(Errno::FAULT)?;
+        self.check(&range).map_err(|_| Errno::FAULT)?;
+        let region = self
+            .overlapping(&(at..at + 1))
+            .next()
+            .ok_or(Errno::FAULT)?
+            .1;
+        if new <= old {
+            if new < old {
+                self.unmap(at + new..range.end)?;
+            }
+            return Ok(at);
+        }
+        if self.is_free(&(range.end..at + new)) {
+            self.map(Some(range.end), new - old, region.rights)?;
+            return Ok(at);
+        }
+        if !may_move || region.rights.0 & 1 == 0 {
+            return Err(Errno::NOMEM);
+        }
+        let to = self.map(None, new, Rights::WRITE)?;
+        // SAFETY: the old one is there and can be read, and the new one is larger.
+        unsafe {
+            std::ptr::copy_nonoverlapping(at as *const u8, to as *mut u8, old as usize);
+        }
+        if region.rights != Rights::WRITE {
+            set_rights(&(to..to + new), region.rights)?;
+            if let Some(new) = self.regions.get_mut(&to) {
+                new.rights = region.rights;
+            }
+        }
+        self.unmap(range)?;
+        Ok(to)
     }
 
     /// Whether all of `range` is free.
@@ -360,6 +442,9 @@ impl Memory {
         // SAFETY: just given, writable, and at least of that size.
         unsafe {
             std::ptr::copy_nonoverlapping(contents.as_ptr(), start as *mut u8, count);
+        }
+        if let Some(region) = self.regions.get_mut(&start) {
+            region.kind = Contents::File;
         }
         self.protect(start..start + pages(size)?, rights, codes)?;
         Ok(start)
@@ -488,6 +573,7 @@ impl Memory {
                 Region {
                     end: part.end,
                     rights,
+                    kind: region.kind,
                 },
             );
         }
@@ -529,6 +615,7 @@ impl Memory {
         set_rights(&(at..at + size), Rights(5))?;
         if let Some(region) = self.regions.get_mut(&at) {
             region.rights = Rights(5);
+            region.kind = Contents::Detours;
         }
         // SAFETY: only takes addresses.
         unsafe {

@@ -1,41 +1,98 @@
 //! The system calls about processes: to make them, to change their program, to wait for them...
 
-use std::collections::HashMap;
+use std::cell::Cell;
+use std::collections::{BTreeMap, HashMap};
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+use windows_sys::Win32::System::Diagnostics::Debug::{
+    CONTEXT, CONTEXT_CONTROL_AMD64, GetThreadContext,
+};
 use windows_sys::Win32::System::Threading::{
-    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, INFINITE, OpenProcess,
-    PROCESS_QUERY_INFORMATION, PROCESS_TERMINATE, PROCESS_VM_OPERATION, PROCESS_VM_WRITE,
-    SetWaitableTimer, TIMER_ALL_ACCESS, TerminateProcess, WaitForMultipleObjects,
-    WaitForSingleObject,
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, GetCurrentProcess,
+    GetCurrentThreadId, INFINITE, OpenProcess, OpenThread, PROCESS_QUERY_INFORMATION,
+    PROCESS_TERMINATE, PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE, ResumeThread,
+    SetWaitableTimer, SuspendThread, THREAD_GET_CONTEXT, THREAD_SUSPEND_RESUME, TIMER_ALL_ACCESS,
+    TerminateProcess, WaitForMultipleObjects, WaitForSingleObject,
 };
 
 use crate::errno::Errno;
-use crate::kernel::{End, Job, Kernel, Key, Process};
-use crate::shared::{self, kernel};
-use crate::signals::{Next, PIPE};
+use crate::kernel::{End, Job, Kernel, Key, Process, SUPERVISOR, Thread};
+use crate::memory::Memory;
+use crate::shared::{self, SLOTS, kernel};
+use crate::signals::{ALARM, Info, Next, PIPE, Signals, State};
 use crate::thread::{Block, Registers};
 use crate::tree::{Kind, Tree};
-use crate::{Answer, elf, memory, rewrite};
+use crate::{Answer, elf, futex, memory, rewrite, thread};
 
 /// The process of Linux that this one runs, and the slot it has.
 static CURRENT: AtomicU32 = AtomicU32::new(0);
 static SLOT: AtomicUsize = AtomicUsize::new(0);
-/// Whether there may be signals to deal with. `wait` finds out on its way.
-static LOOK: AtomicBool = AtomicBool::new(true);
+/// Whether it has had more than one thread. Then it cannot be used again.
+static MANY: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    /// The number of this thread on Linux, and its event.
+    static THREAD: Cell<u32> = const { Cell::new(0) };
+    static EVENT: Cell<usize> = const { Cell::new(0) };
+    static TIMER: Cell<usize> = const { Cell::new(0) };
+    /// Whether there may be signals to deal with. `wait` finds out on its way.
+    static LOOK: Cell<bool> = const { Cell::new(true) };
+}
 
 /// Whether there are signals to deal with.
 pub fn has_signals() -> bool {
-    LOOK.swap(true, Ordering::Relaxed) && kernel(|k| me(k, |p| p.signals.any()))
+    LOOK.replace(true)
+        && kernel(|k| {
+            me(k, |p| {
+                let (thread, signals, _) = split(p);
+                signals.any(&thread.mask)
+            })
+        })
+}
+
+/// This thread, and what it uses most of its process.
+pub fn split(process: &mut Process) -> (&mut Thread, &mut Signals, &mut Memory) {
+    match process.threads.get_mut(&THREAD.get()) {
+        Some(thread) => (thread, &mut process.signals, &mut process.memory),
+        // As the process, it is there until it ends.
+        None => std::process::abort(),
+    }
+}
+
+/// Says what this thread waits for.
+fn set_waits(kernel: &mut Kernel, keys: Vec<Key>) {
+    me(kernel, |p| split(p).0.waits = keys);
+}
+
+/// The event that wakes this thread.
+pub fn event() -> usize {
+    EVENT.get()
+}
+
+/// Says that this thread starts running a program. `false` if the process has already ended.
+pub fn begin(block: u64) -> bool {
+    // SAFETY: takes no arguments.
+    let windows = unsafe { GetCurrentThreadId() };
+    kernel(|k| {
+        let thread = k
+            .processes
+            .get_mut(&current())
+            .and_then(|p| p.threads.get_mut(&THREAD.get()));
+        thread
+            .map(|t| (t.windows, t.block) = (windows, block))
+            .is_some()
+    })
 }
 
 /// Says which process this one runs from now on.
 pub fn set_current(process: u32) {
     CURRENT.store(process, Ordering::Relaxed);
+    THREAD.set(process);
+    EVENT.set(SLOT.load(Ordering::Relaxed));
 }
 
 /// Says which slot this process has.
@@ -59,8 +116,7 @@ pub fn me<T>(kernel: &mut Kernel, f: impl FnOnce(&mut Process) -> T) -> T {
 
 /// Waits until this process is woken, or until the time comes.
 pub fn pause(until: Option<Instant>) {
-    static TIMER: OnceLock<usize> = OnceLock::new();
-    let event = shared::event(SLOT.load(Ordering::Relaxed));
+    let event = shared::event(EVENT.get());
     let Some(until) = until else {
         // SAFETY: the handle is never closed.
         unsafe { WaitForSingleObject(event, INFINITE) };
@@ -70,15 +126,18 @@ pub fn pause(until: Option<Instant>) {
     if left.is_zero() {
         return;
     }
-    // SAFETY: takes no pointers. The normal wait is only right to some 15 ms.
-    let timer = *TIMER.get_or_init(|| unsafe {
-        CreateWaitableTimerExW(
-            std::ptr::null(),
-            std::ptr::null(),
-            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-            TIMER_ALL_ACCESS,
-        ) as usize
-    }) as HANDLE;
+    if TIMER.get() == 0 {
+        // SAFETY: takes no pointers. The normal wait is only right to some 15 ms.
+        TIMER.set(unsafe {
+            CreateWaitableTimerExW(
+                std::ptr::null(),
+                std::ptr::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS,
+            )
+        } as usize);
+    }
+    let timer = TIMER.get() as HANDLE;
     let time = -i64::try_from(left.as_nanos().div_ceil(100)).unwrap_or(i64::MAX);
     // SAFETY: both handles last as long as the process.
     unsafe {
@@ -96,19 +155,19 @@ pub fn wait(
     loop {
         let answer = kernel(|k| {
             let answer = f(k);
-            let wakes = me(k, |p| {
-                if answer != Err(Errno::WAIT) {
-                    p.waits.clear();
+            let (wakes, signals) = me(k, |p| {
+                let (thread, signals, _) = split(p);
+                let signals = signals.any(&thread.mask);
+                if answer != Err(Errno::WAIT) || signals {
+                    thread.waits.clear();
                 }
-                std::mem::take(&mut p.files.wakes)
+                (std::mem::take(&mut p.files.wakes), signals)
             });
             if !wakes.is_empty() {
                 k.wake(&wakes);
             }
-            let signals = me(k, |p| p.signals.any());
-            LOOK.store(signals, Ordering::Relaxed);
+            LOOK.set(signals);
             if answer == Err(Errno::WAIT) && signals {
-                me(k, |p| p.waits.clear());
                 return Err(Errno::INTR);
             }
             answer
@@ -117,7 +176,7 @@ pub fn wait(
             return answer;
         }
         if until.is_some_and(|until| until <= Instant::now()) {
-            kernel(|k| me(k, |p| p.waits.clear()));
+            kernel(|k| set_waits(k, Vec::new()));
             return late;
         }
         pause(until);
@@ -141,8 +200,11 @@ fn open(slot: usize, process: u32) -> Result<HANDLE, Errno> {
         // SAFETY: only the list had it.
         unsafe { CloseHandle(handle as HANDLE) };
     }
-    let rights =
-        PROCESS_VM_OPERATION | PROCESS_VM_WRITE | PROCESS_QUERY_INFORMATION | PROCESS_TERMINATE;
+    let rights = PROCESS_VM_OPERATION
+        | PROCESS_VM_READ
+        | PROCESS_VM_WRITE
+        | PROCESS_QUERY_INFORMATION
+        | PROCESS_TERMINATE;
     // SAFETY: takes no pointers.
     let handle = unsafe { OpenProcess(rights, 0, process) };
     if handle.is_null() {
@@ -160,6 +222,7 @@ pub fn fork(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
     const VFORK: u64 = 0x4000;
     const SET_POINTER: u64 = 0x8_0000;
     const PARENT_NUMBER: u64 = 0x10_0000;
+    const CLEAR: u64 = 0x20_0000;
     const CHILD_NUMBER: u64 = 0x100_0000;
     let (flags, stack) = match number {
         56 => (a[0], a[1]),
@@ -167,23 +230,27 @@ pub fn fork(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
         _ => (0, 0),
     };
     if flags & SHARE_THREAD != 0 {
-        return Err(Errno::NOSYS);
+        return add_thread(block, flags, a);
     }
     let slot = wait(None, Ok(0), |k| match k.take_idle() {
         Some(slot) => Ok(slot as u64),
         None => {
-            me(k, |p| p.waits = vec![Key::Worker]);
+            set_waits(k, vec![Key::Worker]);
             Err(Errno::WAIT)
         }
     })? as usize;
-    let (parts, process) = kernel(|k| {
-        (
-            me(k, |p| p.memory.parts(block.registers.rsp)),
-            k.slots[slot].process,
-        )
+    let process = kernel(|k| k.slots[slot].process);
+    let target = open(slot, process);
+    let (parts, others) = kernel(|k| {
+        me(k, |p| {
+            let others = stop_others(p);
+            (p.memory.parts(block.registers.rsp), others)
+        })
     });
-    // Outside of the lock: only this thread changes this memory.
-    let copied = open(slot, process).and_then(|to| parts.iter().try_for_each(|part| part.copy(to)));
+    // Outside of the lock: only this thread is going to change this memory. Nothing here can ask
+    // for memory, as one of the threads that are stopped may have been doing it.
+    let copied = target.and_then(|to| parts.iter().try_for_each(|part| part.copy(to)));
+    let_go(&others);
     if let Err(error) = copied {
         // What it has got is of no use. Another will take its place.
         if let Ok(handle) = open(slot, process) {
@@ -203,6 +270,7 @@ pub fn fork(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
         block.pointer()
     };
     let child = kernel(|k| {
+        let child = k.number();
         let new = me(k, |p| Process {
             memory: p.memory.clone(),
             files: p.files.fork(),
@@ -211,10 +279,19 @@ pub fn fork(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
             group: p.group,
             session: p.session,
             slot,
-            waits: Vec::new(),
+            threads: BTreeMap::from([(
+                child,
+                Thread {
+                    event: slot,
+                    mask: split(p).0.mask.fork(),
+                    clear: if flags & CLEAR != 0 { a[3] } else { 0 },
+                    ..Thread::default()
+                },
+            )]),
+            alarm: None,
             ended: None,
         });
-        let child = k.add(new);
+        k.processes.insert(child, new);
         k.slots[slot].job = Some((
             child,
             Job::Go {
@@ -241,13 +318,12 @@ pub fn fork(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
                     .processes
                     .get(&child)
                     .is_some_and(|c| c.ended.is_none() && c.files.holds_parent);
-                me(k, |p| {
-                    p.waits = if going {
-                        vec![Key::Released(child)]
-                    } else {
-                        Vec::new()
-                    };
-                });
+                let keys = if going {
+                    vec![Key::Released(child)]
+                } else {
+                    Vec::new()
+                };
+                set_waits(k, keys);
                 going
             });
             if !going {
@@ -257,6 +333,150 @@ pub fn fork(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
         }
     }
     Ok(u64::from(child))
+}
+
+/// `clone` when it makes a thread: one of Windows, in this same process.
+fn add_thread(block: &mut Block, flags: u64, a: [u64; 6]) -> Answer {
+    const SET_POINTER: u64 = 0x8_0000;
+    const PARENT_NUMBER: u64 = 0x10_0000;
+    const CLEAR: u64 = 0x20_0000;
+    const CHILD_NUMBER: u64 = 0x100_0000;
+    MANY.store(true, Ordering::Relaxed);
+    let (number, event) = kernel(|k| {
+        let event = k.events.pop().ok_or(Errno::AGAIN)?;
+        let number = k.number();
+        me(k, |p| {
+            let (thread, _, memory) = split(p);
+            for (flag, address) in [(PARENT_NUMBER, a[2]), (CHILD_NUMBER, a[3])] {
+                if flags & flag != 0 {
+                    memory.put(address, &number.to_le_bytes())?;
+                }
+            }
+            let new = Thread {
+                event,
+                mask: thread.mask.child(),
+                clear: if flags & CLEAR != 0 { a[3] } else { 0 },
+                ..Thread::default()
+            };
+            p.threads.insert(number, new);
+            Ok::<_, Errno>(())
+        })?;
+        Ok::<_, Errno>((number, event))
+    })?;
+    let registers = Registers {
+        rax: 0,
+        rsp: a[1],
+        ..block.registers.clone()
+    };
+    let pointer = if flags & SET_POINTER != 0 {
+        a[4]
+    } else {
+        block.pointer()
+    };
+    let started = std::thread::Builder::new()
+        .stack_size(512 << 10)
+        .spawn(move || {
+            THREAD.set(number);
+            EVENT.set(event);
+            let _ = thread::run(registers, pointer);
+            if TIMER.get() != 0 {
+                // SAFETY: only this thread had it.
+                unsafe { CloseHandle(TIMER.get() as HANDLE) };
+            }
+        });
+    if started.is_err() {
+        kernel(|k| {
+            k.events.push(event);
+            me(k, |p| p.threads.remove(&number));
+        });
+        return Err(Errno::AGAIN);
+    }
+    Ok(u64::from(number))
+}
+
+/// Stops the other threads of this process. With the lock, so none of them has it.
+fn stop_others(process: &mut Process) -> Vec<usize> {
+    #[repr(C, align(16))]
+    struct Context(CONTEXT);
+    let mine = THREAD.get();
+    let others = process
+        .threads
+        .iter()
+        .filter(|&(&n, t)| n != mine && t.windows != 0);
+    let mut out = Vec::new();
+    for (_, thread) in others {
+        // SAFETY: a thread of ours. Asking for its registers makes sure that it has stopped.
+        unsafe {
+            let rights = THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT;
+            let handle = OpenThread(rights, 0, thread.windows);
+            if handle.is_null() {
+                continue;
+            }
+            SuspendThread(handle);
+            let mut context: Context = std::mem::zeroed();
+            context.0.ContextFlags = CONTEXT_CONTROL_AMD64;
+            GetThreadContext(handle, &mut context.0);
+            out.push(handle as usize);
+        }
+    }
+    out
+}
+
+/// Undoes [`stop_others`].
+fn let_go(threads: &[usize]) {
+    for &handle in threads {
+        // SAFETY: only that function had it.
+        unsafe {
+            ResumeThread(handle as HANDLE);
+            CloseHandle(handle as HANDLE);
+        }
+    }
+}
+
+/// Ends this process of Windows, when it had several threads: it cannot be left as new.
+fn vanish() -> ! {
+    // SAFETY: the other threads are stopped, and none has the lock of the container.
+    unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+    std::process::abort()
+}
+
+/// `exit`: ends this thread, and the process if it was the last.
+pub fn end_thread(block: &mut Block, code: u8) {
+    let clear = kernel(|k| {
+        let (last, clear) = me(k, |p| {
+            let (thread, _, memory) = split(p);
+            if thread.clear != 0 {
+                let _ = memory.put(thread.clear, &[0; 4]);
+            }
+            (p.threads.len() == 1, split(p).0.clear)
+        });
+        if last {
+            return None;
+        }
+        if let Some(thread) = me(k, |p| p.threads.remove(&THREAD.get()))
+            && thread.event >= SLOTS
+        {
+            k.events.push(thread.event);
+        }
+        Some(clear)
+    });
+    match clear {
+        None => finish(block, End::Code(code)),
+        Some(clear) => {
+            if clear != 0 {
+                futex::wake(clear, 1, u32::MAX);
+            }
+            block.leave();
+        }
+    }
+}
+
+/// Waits for ever if this process still has a program: its first thread has ended, but not the
+/// others, and the last one will end it all.
+pub fn wait_for_threads() {
+    while MANY.load(Ordering::Relaxed) {
+        std::thread::park();
+    }
 }
 
 /// The program that a file is for: itself, or the one named in its first line.
@@ -361,9 +581,55 @@ pub fn exec_call(block: &mut Block, a: [u64; 6]) -> Answer {
             Ok::<_, Errno>((p.memory.text(a[0])?, list(a[1])?, list(a[2])?))
         })
     })?;
+    if MANY.load(Ordering::Relaxed) {
+        return exec_elsewhere(&path, &arguments, &environment);
+    }
     block.registers = exec(&path, &arguments, &environment)?;
     block.set_pointer(0);
     Ok(0)
+}
+
+/// Runs another program as this same process, but in another one of Windows, since the threads
+/// of this one cannot be taken away.
+fn exec_elsewhere(path: &str, arguments: &[String], environment: &[String]) -> Answer {
+    kernel(|k| {
+        let from = me(k, |p| p.files.current);
+        let program = resolve(&k.tree, from, path, &mut arguments.to_vec())?;
+        elf::check(&k.tree, &program)
+    })?;
+    let slot = wait(None, Ok(0), |k| match k.take_idle() {
+        Some(slot) => Ok(slot as u64),
+        None => {
+            set_waits(k, vec![Key::Worker]);
+            Err(Errno::WAIT)
+        }
+    })? as usize;
+    kernel(|k| {
+        let number = current();
+        let events = me(k, |p| {
+            // For ever.
+            let _ = stop_others(p);
+            let mask = split(p).0.mask.clone();
+            let new = Thread {
+                event: slot,
+                mask,
+                ..Thread::default()
+            };
+            p.slot = slot;
+            p.memory = p.memory.empty();
+            let old = std::mem::replace(&mut p.threads, BTreeMap::from([(number, new)]));
+            old.into_values().map(|t| t.event).collect::<Vec<_>>()
+        });
+        k.events.extend(events.into_iter().filter(|&e| e >= SLOTS));
+        let job = Job::Exec {
+            path: path.to_owned(),
+            arguments: arguments.to_vec(),
+            environment: environment.to_vec(),
+        };
+        k.slots[slot].job = Some((number, job));
+        shared::wake(slot);
+    });
+    vanish()
 }
 
 /// `wait4`.
@@ -404,37 +670,40 @@ fn wait_child(which: i32, status: u64, options: u64) -> Answer {
             None if !any => Err(Errno::CHILD),
             None if options & DO_NOT_WAIT != 0 => Ok(0),
             None => {
-                me(k, |p| p.waits = vec![Key::Child(mine)]);
+                set_waits(k, vec![Key::Child(mine)]);
                 Err(Errno::WAIT)
             }
         }
     })
 }
 
-/// Sends a signal to a process.
-fn signal(k: &mut Kernel, number: u32, signal: u32) {
+/// Sends a signal to a process, or to one of its threads.
+fn signal(k: &mut Kernel, number: u32, thread: Option<u32>, signal: u32) {
     let Some(process) = k.processes.get_mut(&number) else {
         return;
     };
+    let ends = process
+        .threads
+        .iter()
+        .any(|(&n, t)| thread.is_none_or(|w| w == n) && process.signals.ends_with(&t.mask, signal));
     // The first process only gets the signals it has a handler for.
-    if signal == 0 || process.ended.is_some() || number == 1 && process.signals.ends_with(signal) {
+    if signal == 0 || process.ended.is_some() || number == 1 && ends {
         return;
     }
-    let slot = process.slot;
-    let at_once = process.signals.ends_with(signal) && process.waits.is_empty();
-    process.signals.raise(signal);
-    if at_once && number != current() {
+    let waits = process.threads.len() == 1 && process.threads.values().all(|t| !t.waits.is_empty());
+    if ends && !waits && number != current() {
         // It may be calculating, and never look. As this thread has the lock, that one is not
         // in the middle of a change.
-        let windows = k.slots[slot].process;
-        if let Ok(handle) = open(slot, windows) {
+        let slot = process.slot;
+        if let Ok(handle) = open(slot, k.slots[slot].process) {
             // SAFETY: one of ours. The supervisor starts another in its place.
             unsafe { TerminateProcess(handle, 0) };
             shared::wake_lock();
             k.end(number, End::Signal(signal));
         }
     } else {
-        shared::wake(slot);
+        k.raise(number, thread, signal);
+        LOOK.set(true);
     }
 }
 
@@ -462,51 +731,232 @@ fn kill(which: i32, number: u64) -> Answer {
             return Err(Errno::SRCH);
         }
         for target in targets {
-            signal(k, target, number as u32);
+            signal(k, target, None, number as u32);
         }
         Ok(0)
     })
 }
 
-/// Deals with the signals that have come, when a call is over. `call` is its number if a signal
-/// interrupted it.
-pub fn deal_with_signals(block: &mut Block, call: Option<u64>) {
-    let end = kernel(|k| {
+/// `tkill` and `tgkill`.
+fn kill_thread(which: u32, number: u64) -> Answer {
+    if number > 64 {
+        return Err(Errno::INVAL);
+    }
+    kernel(|k| {
+        let mut all = k.processes.iter();
+        let found = all.find(|(_, p)| p.threads.contains_key(&which));
+        let process = *found.ok_or(Errno::SRCH)?.0;
+        signal(k, process, Some(which), number as u32);
+        Ok(0)
+    })
+}
+
+/// Stops the threads that were calculating and have signals. Only for the supervisor. Tells
+/// whether some have to be tried again soon.
+pub fn interrupt() -> bool {
+    kernel(|k| {
+        let mut all = std::mem::take(&mut k.interrupts);
+        all.sort_unstable();
+        all.dedup();
+        for (number, thread_number) in all {
+            let Some(process) = k.processes.get(&number) else {
+                continue;
+            };
+            let Some(thread) = process.threads.get(&thread_number) else {
+                continue;
+            };
+            if !process.signals.any(&thread.mask) {
+                continue;
+            }
+            let may = |at| memory::is_of_program(at) && !process.memory.is_detour(at);
+            let done = thread.windows != 0
+                && open(process.slot, k.slots[process.slot].process)
+                    .is_ok_and(|p| thread::interrupt(p, thread.windows, thread.block, may));
+            if !done {
+                // It may be about to sleep without having looked.
+                shared::wake(thread.event);
+                k.interrupts.push((number, thread_number));
+            }
+        }
+        !k.interrupts.is_empty()
+    })
+}
+
+/// Deals with the signals that have come. Returns the one that ends the process, if any.
+fn next_signal(state: &mut State, call: Option<u64>) -> Option<u32> {
+    kernel(|k| {
         me(k, |p| {
-            match p.signals.next() {
-                Next::Nothing => None,
+            let (thread, signals, memory) = split(p);
+            match signals.next(&mut thread.mask) {
+                Next::Nothing => {
+                    thread.mask.resume();
+                    None
+                }
                 Next::End(signal) => Some(signal),
-                Next::Handle(signal) => p
-                    .signals
-                    .enter(&mut p.memory, &mut block.registers, signal, call)
+                Next::Handle(signal) => {
+                    let info = Info {
+                        signal,
+                        ..Info::default()
+                    };
+                    let entered = signals.enter(&mut thread.mask, memory, state, info, call);
                     // Without a stack for the handler, the process ends as with a bad access.
-                    .err()
-                    .map(|_| 11),
+                    entered.err().map(|_| 11)
+                }
             }
         })
+    })
+}
+
+/// Deals with the signals that have come, when a call is over. `call` is its number if a signal
+/// interrupted it.
+pub fn deal_with_signals(block: &mut Block, mut state: State, call: Option<u64>) {
+    match next_signal(&mut state, call) {
+        Some(signal) => finish(block, End::Signal(signal)),
+        None => block.restore(&state),
+    }
+}
+
+/// Deals with the signals that have come to a thread that was calculating. `false` if that ends
+/// the process.
+pub fn see_signals(state: &mut State) -> bool {
+    match next_signal(state, None) {
+        Some(signal) => {
+            end_all(End::Signal(signal));
+            false
+        }
+        None => true,
+    }
+}
+
+/// Deals with something wrong that a thread has done, in the same way.
+pub fn fault(state: &mut State, info: Info) -> bool {
+    let handled = kernel(|k| {
+        me(k, |p| {
+            let (thread, signals, memory) = split(p);
+            signals.handles(&thread.mask, info.signal)
+                && signals
+                    .enter(&mut thread.mask, memory, state, info, None)
+                    .is_ok()
+        })
     });
-    if let Some(signal) = end {
-        finish(block, End::Signal(signal));
+    if !handled {
+        if *crate::calls::TRACE {
+            eprintln!("{} {info:x?} {:x?}", current(), state.words);
+        }
+        end_all(End::Signal(info.signal));
+    }
+    handled
+}
+
+fn end_all(end: End) {
+    let many = MANY.load(Ordering::Relaxed);
+    kernel(|k| {
+        if many {
+            // For ever.
+            let _ = me(k, stop_others);
+        }
+        k.end(current(), end);
+    });
+    if many {
+        vanish();
     }
 }
 
 /// Ends this process.
 pub fn finish(block: &mut Block, end: End) {
-    kernel(|k| k.end(current(), end));
+    end_all(end);
     block.leave();
+}
+
+/// Sets the time for the next alarm, and how often it comes after it. Returns what was left.
+fn set_alarm(first: Duration, every: Duration) -> (Duration, Duration) {
+    kernel(|k| {
+        let new = (!first.is_zero()).then(|| (Instant::now() + first, every));
+        let old = me(k, |p| std::mem::replace(&mut p.alarm, new));
+        shared::wake(SUPERVISOR);
+        old.map_or((Duration::ZERO, Duration::ZERO), |(at, every)| {
+            (at.saturating_duration_since(Instant::now()), every)
+        })
+    })
+}
+
+/// Sends the alarms whose time has come, and tells when the next one is. Only for the supervisor.
+pub fn alarms() -> Option<Instant> {
+    kernel(|k| {
+        let now = Instant::now();
+        let mut due = Vec::new();
+        let mut next: Option<Instant> = None;
+        for (&number, process) in &mut k.processes {
+            let Some((at, every)) = process.alarm else {
+                continue;
+            };
+            if at <= now {
+                due.push(number);
+                process.alarm = (!every.is_zero()).then(|| (now + every, every));
+            }
+            let at = process.alarm.map(|(at, _)| at);
+            next = [next, at].into_iter().flatten().min();
+        }
+        for number in due {
+            signal(k, number, None, ALARM);
+        }
+        next
+    })
 }
 
 /// Serves the calls of this file, or says that it is another one.
 pub fn serve(number: u64, a: [u64; 6]) -> Option<Answer> {
     let answer = match number {
         13 => kernel(|k| me(k, |p| p.signals.action(&mut p.memory, a[0], a[1], a[2]))).map(|()| 0),
-        14 => kernel(|k| me(k, |p| p.signals.block(&mut p.memory, a[0], a[1], a[2]))).map(|()| 0),
+        14 => kernel(|k| {
+            me(k, |p| {
+                let (thread, _, memory) = split(p);
+                thread.mask.block(memory, a[0], a[1], a[2])
+            })
+        })
+        .map(|()| 0),
+        // rt_sigtimedwait
+        128 => {
+            let until = match a[2] {
+                0 => None,
+                at => match crate::calls::time_at(at) {
+                    Ok(time) => Some(Instant::now() + time),
+                    Err(error) => return Some(Err(error)),
+                },
+            };
+            wait(until, Err(Errno::AGAIN), |k| {
+                me(k, |p| {
+                    let (thread, signals, memory) = split(p);
+                    let wanted = memory.number(a[0])?;
+                    if let Some(signal) = signals.take(&mut thread.mask, wanted) {
+                        if a[1] != 0 {
+                            let mut info = [0; 128];
+                            info[0] = signal as u8;
+                            memory.put(a[1], &info)?;
+                        }
+                        return Ok(u64::from(signal));
+                    }
+                    thread.waits = vec![Key::Signal];
+                    Err(Errno::WAIT)
+                })
+            })
+        }
+        // alarm, setitimer
+        37 => {
+            let (left, _) = set_alarm(Duration::from_secs(a[0] & 0xffff_ffff), Duration::ZERO);
+            Ok(left.as_secs() + u64::from(left.subsec_nanos() > 0))
+        }
+        38 if a[0] == 0 => set_timer(a[1], a[2]),
+        202 => futex::serve(a, crate::calls::time_at, |clock| {
+            let (seconds, nanoseconds) = crate::calls::clock_time(clock)?;
+            Ok(Duration::new(seconds.cast_unsigned(), nanoseconds))
+        }),
         // rt_sigsuspend
         130 => {
             let old = kernel(|k| {
                 me(k, |p| {
                     let new = p.memory.number(a[0])?;
-                    p.signals.suspend(new);
+                    split(p).0.mask.suspend(new);
                     Ok::<_, Errno>(())
                 })
             });
@@ -515,13 +965,18 @@ pub fn serve(number: u64, a: [u64; 6]) -> Option<Answer> {
                 Err(error) => Err(error),
             }
         }
-        // getpid, gettid, set_tid_address
-        39 | 186 | 218 => Ok(u64::from(current())),
+        39 => Ok(u64::from(current())),
+        186 => Ok(u64::from(THREAD.get())),
+        // set_tid_address
+        218 => {
+            kernel(|k| me(k, |p| split(p).0.clear = a[0]));
+            Ok(u64::from(THREAD.get()))
+        }
         110 => kernel(|k| me(k, |p| Ok(u64::from(p.parent)))),
         61 => wait_child(a[0] as i32, a[1], a[2]),
         62 => kill(a[0] as i32, a[1]),
-        200 => kill(a[0] as i32, a[1]),
-        234 => kill(a[1] as i32, a[2]),
+        200 => kill_thread(a[0] as u32, a[1]),
+        234 => kill_thread(a[1] as u32, a[2]),
         111 => kernel(|k| me(k, |p| Ok(u64::from(p.group)))),
         // getpgid, getsid
         121 | 124 => kernel(|k| {
@@ -556,7 +1011,36 @@ pub fn serve(number: u64, a: [u64; 6]) -> Option<Answer> {
     Some(answer)
 }
 
+/// `setitimer`, for real time.
+fn set_timer(new: u64, old: u64) -> Answer {
+    let time = |at| {
+        let value = crate::calls::pair_at(at)?;
+        Ok::<_, Errno>(Duration::from_secs(value.0) + Duration::from_micros(value.1))
+    };
+    let (left, every) = if new == 0 {
+        return Err(Errno::FAULT);
+    } else {
+        set_alarm(time(new + 16)?, time(new)?)
+    };
+    if old != 0 {
+        let words = [every, left].map(|t| [t.as_secs(), u64::from(t.subsec_micros())]);
+        let bytes: Vec<u8> = words
+            .concat()
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        kernel(|k| me(k, |p| p.memory.put(old, &bytes)))?;
+    }
+    Ok(0)
+}
+
 /// What writing to a pipe without readers brings.
 pub fn broken_pipe() {
-    kernel(|k| me(k, |p| p.signals.raise(PIPE)));
+    kernel(|k| {
+        me(k, |p| {
+            let (thread, signals, _) = split(p);
+            signals.raise(Some(&mut thread.mask), PIPE);
+        });
+    });
+    LOOK.set(true);
 }

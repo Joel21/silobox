@@ -8,14 +8,23 @@ use std::arch::{asm, naked_asm};
 use std::mem::offset_of;
 use std::sync::OnceLock;
 
-use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, EXCEPTION_BREAKPOINT};
-use windows_sys::Win32::System::Diagnostics::Debug::{
-    AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH,
-    EXCEPTION_POINTERS,
+use windows_sys::Win32::Foundation::{
+    CloseHandle, EXCEPTION_ACCESS_VIOLATION, EXCEPTION_BREAKPOINT, EXCEPTION_DATATYPE_MISALIGNMENT,
+    EXCEPTION_ILLEGAL_INSTRUCTION, EXCEPTION_INT_DIVIDE_BY_ZERO, EXCEPTION_INT_OVERFLOW,
+    EXCEPTION_PRIV_INSTRUCTION, EXCEPTION_SINGLE_STEP, HANDLE,
 };
-use windows_sys::Win32::System::Threading::{TlsAlloc, TlsGetValue, TlsSetValue};
+use windows_sys::Win32::System::Diagnostics::Debug::{
+    AddVectoredExceptionHandler, CONTEXT, CONTEXT_CONTROL_AMD64, CONTEXT_XSTATE_AMD64,
+    EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS, GetThreadContext,
+    GetXStateFeaturesMask, LocateXStateFeature, ReadProcessMemory, SetThreadContext,
+};
+use windows_sys::Win32::System::Threading::{
+    OpenThread, ResumeThread, SuspendThread, THREAD_GET_CONTEXT, THREAD_SET_CONTEXT,
+    THREAD_SUSPEND_RESUME, TlsAlloc, TlsGetValue, TlsSetValue,
+};
 
-use crate::{calls, rewrite};
+use crate::signals::{Info, RIP, RSP, State};
+use crate::{calls, memory, processes, rewrite};
 
 /// What a thread is doing, for the code in this file and for the system calls.
 #[repr(C, align(64))]
@@ -33,9 +42,28 @@ pub struct Block {
     host_stack: u64,
     /// Address of what belongs to the thread, as the program set it.
     pointer: u64,
-    /// Not 0 when the program has ended.
-    leaving: u64,
+    /// How to go on after a system call: one of the constants below.
+    way: u64,
+    /// What [`Registers`] do not have, for when everything has to be as it was.
+    rip: u64,
+    r11: u64,
+    flags: u64,
+    /// Where the last of them are read from.
+    last: u64,
+    /// Where the program was when the supervisor stopped it.
+    stopped: [u64; 2],
+    /// What an exception found, for [`after_exception`].
+    found: Option<(State, Option<Info>)>,
 }
+
+/// Go back, as after any system call.
+const BACK: u64 = 0;
+/// The program has ended.
+const LEAVE: u64 = 1;
+/// Go back with every register as told.
+const EXACT: u64 = 2;
+/// The same, also with the vector registers.
+const EXACT_WITH_VECTORS: u64 = 3;
 
 /// The registers of the program.
 #[repr(C)]
@@ -62,12 +90,58 @@ pub struct Registers {
 impl Block {
     /// Ends the program when the current system call is over.
     pub fn leave(&mut self) {
-        self.leaving = 1;
+        self.way = LEAVE;
     }
 
     /// Whether the program has ended.
     pub fn is_leaving(&self) -> bool {
-        self.leaving != 0
+        self.way == LEAVE
+    }
+
+    /// Goes on, after this call, with everything as told.
+    pub fn restore(&mut self, state: &State) {
+        let w = &state.words;
+        self.registers = Registers {
+            r8: w[0],
+            r9: w[1],
+            r10: w[2],
+            r12: w[4],
+            r13: w[5],
+            r14: w[6],
+            r15: w[7],
+            rdi: w[8],
+            rsi: w[9],
+            rbp: w[10],
+            rbx: w[11],
+            rdx: w[12],
+            rax: w[13],
+            rcx: w[14],
+            rsp: w[15],
+        };
+        (self.r11, self.rip, self.flags) = (w[3], w[RIP], w[17]);
+        self.way = EXACT;
+        if !state.vectors.is_empty() {
+            let size = state.vectors.len().min(self.vectors.len());
+            self.vectors[..size].copy_from_slice(&state.vectors[..size]);
+            self.way = EXACT_WITH_VECTORS;
+        }
+    }
+
+    /// Undoes [`Block::restore`], but for the registers.
+    pub fn go_back(&mut self) {
+        self.way = BACK;
+    }
+
+    /// Everything as it is at a system call.
+    pub fn state(&self) -> State {
+        let r = &self.registers;
+        State {
+            words: [
+                r.r8, r.r9, r.r10, 0x202, r.r12, r.r13, r.r14, r.r15, r.rdi, r.rsi, r.rbp, r.rbx,
+                r.rdx, r.rax, r.rcx, r.rsp, r.rcx, 0x202,
+            ],
+            vectors: Vec::new(),
+        }
     }
 
     /// Sets the address of what belongs to the thread. It takes effect on going back.
@@ -86,6 +160,7 @@ impl Block {
 struct Slots {
     block: u32,
     pointer: u32,
+    scratch: u32,
 }
 
 static SLOTS: OnceLock<Slots> = OnceLock::new();
@@ -106,6 +181,11 @@ const fn place(slot: u32) -> u32 {
 /// Where the program finds, in `gs`, what [`Block::set_pointer`] set.
 pub fn pointer_slot() -> u32 {
     SLOTS.get().map_or(place(0), |s| place(s.pointer))
+}
+
+/// Where a detour can keep a register for a moment, in `gs`.
+pub fn scratch_slot() -> u32 {
+    SLOTS.get().map_or(place(0), |s| place(s.scratch))
 }
 
 /// Gets this process ready to run programs.
@@ -129,6 +209,7 @@ pub fn prepare() -> Result<(), String> {
     let slots = Slots {
         block: slot()?,
         pointer: slot()?,
+        scratch: slot()?,
     };
     if SLOTS.set(slots).is_err() {
         return Err("prepared twice".into());
@@ -208,8 +289,6 @@ unsafe extern "C" fn enter() {
         "xor edx, edx",
         "xrstor64 [rbx + {vectors}]",
         "6:",
-        "cmp qword ptr [rbx + {leaving}], 0",
-        "jne {leave}",
         // Windows forgets it when the thread waits.
         "mov rdx, [rbx + {pointer}]",
         "rdfsbase rcx",
@@ -218,7 +297,9 @@ unsafe extern "C" fn enter() {
         "wrfsbase rdx",
         "7:",
         "mov r11, rbx",
-        "jmp {back}",
+        "cmp qword ptr [r11 + {way}], {normal}",
+        "je {back}",
+        "jmp {other}",
         rax = const REGISTERS + offset_of!(Registers, rax),
         rbx = const REGISTERS + offset_of!(Registers, rbx),
         rcx = const REGISTERS + offset_of!(Registers, rcx),
@@ -237,10 +318,11 @@ unsafe extern "C" fn enter() {
         host = const offset_of!(Block, host_stack),
         low = const offset_of!(Block, low_vectors),
         vectors = const offset_of!(Block, vectors),
-        leaving = const offset_of!(Block, leaving),
+        way = const offset_of!(Block, way),
+        normal = const BACK,
         pointer = const offset_of!(Block, pointer),
         serve = sym calls::serve,
-        leave = sym leave,
+        other = sym other_way,
         back = sym back,
     )
 }
@@ -283,6 +365,81 @@ unsafe extern "C" fn back() {
         r14 = const REGISTERS + offset_of!(Registers, r14),
         r15 = const REGISTERS + offset_of!(Registers, r15),
     )
+}
+
+/// Goes on in one of the less common ways, for the block that `r11` points to.
+#[unsafe(naked)]
+unsafe extern "C" fn other_way() {
+    naked_asm!(
+        "cmp qword ptr [r11 + {way}], {end}",
+        "je {leave}",
+        "cmp qword ptr [r11 + {way}], {vectors_too}",
+        "jne 2f",
+        "mov eax, 0xe7",
+        "xor edx, edx",
+        "xrstor64 [r11 + {vectors}]",
+        "2:",
+        "mov qword ptr [r11 + {way}], {normal}",
+        // The last three come from the stack, under what the program may have there.
+        "mov rdx, [r11 + {rsp}]",
+        "mov rax, [r11 + {rip}]",
+        "mov [rdx - 136], rax",
+        "mov rax, [r11 + {flags}]",
+        "mov [rdx - 144], rax",
+        "mov rax, [r11 + {r11}]",
+        "mov [rdx - 152], rax",
+        "sub rdx, 152",
+        "mov [r11 + {last}], rdx",
+        "mov rax, [r11 + {rax}]",
+        "mov rbx, [r11 + {rbx}]",
+        "mov rcx, [r11 + {rcx}]",
+        "mov rdx, [r11 + {rdx}]",
+        "mov rsi, [r11 + {rsi}]",
+        "mov rdi, [r11 + {rdi}]",
+        "mov rbp, [r11 + {rbp}]",
+        "mov r8, [r11 + {r8}]",
+        "mov r9, [r11 + {r9}]",
+        "mov r10, [r11 + {r10}]",
+        "mov r12, [r11 + {r12}]",
+        "mov r13, [r11 + {r13}]",
+        "mov r14, [r11 + {r14}]",
+        "mov r15, [r11 + {r15}]",
+        "mov rsp, [r11 + {last}]",
+        "pop r11",
+        "popfq",
+        "ret 128",
+        way = const offset_of!(Block, way),
+        end = const LEAVE,
+        normal = const BACK,
+        vectors_too = const EXACT_WITH_VECTORS,
+        vectors = const offset_of!(Block, vectors),
+        rip = const offset_of!(Block, rip),
+        r11 = const offset_of!(Block, r11),
+        flags = const offset_of!(Block, flags),
+        last = const offset_of!(Block, last),
+        leave = sym leave,
+        rax = const REGISTERS + offset_of!(Registers, rax),
+        rbx = const REGISTERS + offset_of!(Registers, rbx),
+        rcx = const REGISTERS + offset_of!(Registers, rcx),
+        rdx = const REGISTERS + offset_of!(Registers, rdx),
+        rsi = const REGISTERS + offset_of!(Registers, rsi),
+        rdi = const REGISTERS + offset_of!(Registers, rdi),
+        rbp = const REGISTERS + offset_of!(Registers, rbp),
+        rsp = const REGISTERS + offset_of!(Registers, rsp),
+        r8 = const REGISTERS + offset_of!(Registers, r8),
+        r9 = const REGISTERS + offset_of!(Registers, r9),
+        r10 = const REGISTERS + offset_of!(Registers, r10),
+        r12 = const REGISTERS + offset_of!(Registers, r12),
+        r13 = const REGISTERS + offset_of!(Registers, r13),
+        r14 = const REGISTERS + offset_of!(Registers, r14),
+        r15 = const REGISTERS + offset_of!(Registers, r15),
+    )
+}
+
+/// Where the supervisor sends a thread that was calculating, for it to see its signals.
+#[unsafe(naked)]
+unsafe extern "C" fn stop() {
+    naked_asm!("int3")
 }
 
 /// Room under the registers kept by [`start`]: 32 bytes that functions of Windows expect, and
@@ -358,7 +515,13 @@ pub fn run(registers: Registers, pointer: u64) -> Result<(), String> {
         registers,
         host_stack: 0,
         pointer: 0,
-        leaving: 0,
+        way: BACK,
+        rip: 0,
+        r11: 0,
+        flags: 0,
+        last: 0,
+        stopped: [0; 2],
+        found: None,
     });
     block.set_pointer(pointer);
     let place = &raw mut *block;
@@ -367,8 +530,10 @@ pub fn run(registers: Registers, pointer: u64) -> Result<(), String> {
         if TlsSetValue(slots().block, place.cast()) == 0 {
             return Err("the state of the thread could not be set".into());
         }
-        asm!("wrfsbase {}", in(reg) pointer);
-        start(place);
+        if processes::begin(place as u64) {
+            asm!("wrfsbase {}", in(reg) pointer);
+            start(place);
+        }
         TlsSetValue(slots().block, std::ptr::null());
         asm!("wrfsbase {}", in(reg) 0_u64);
     }
@@ -377,38 +542,232 @@ pub fn run(registers: Registers, pointer: u64) -> Result<(), String> {
 
 /// The slots, which have to be the same in all the processes of a container, as they are in the
 /// code of the programs.
-pub fn slot_numbers() -> (u32, u32) {
+pub fn slot_numbers() -> [u64; 4] {
     let slots = slots();
-    (slots.block, slots.pointer)
+    [
+        u64::from(slots.block),
+        u64::from(slots.pointer),
+        u64::from(slots.scratch),
+        stop as *const () as u64,
+    ]
 }
 
-/// Deals with the exceptions of the program that are not its fault.
+/// The registers of a thread. Windows wants them at a multiple of 16.
+#[repr(C, align(16))]
+struct Context(CONTEXT);
+
+/// Stops a thread of another process that is calculating, for it to see its signals. `may` tells
+/// whether it can be stopped at an address. Returns whether it was.
+pub fn interrupt(process: HANDLE, thread: u32, block: u64, may: impl Fn(u64) -> bool) -> bool {
+    let rights = THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT;
+    // SAFETY: the thread is stopped while its registers change, and the block is there while the
+    // thread is known. All the structures are right.
+    unsafe {
+        let handle = OpenThread(rights, 0, thread);
+        if handle.is_null() {
+            return false;
+        }
+        let mut context: Context = std::mem::zeroed();
+        context.0.ContextFlags = CONTEXT_CONTROL_AMD64;
+        SuspendThread(handle);
+        let mut done = false;
+        if GetThreadContext(handle, &mut context.0) != 0 && may(context.0.Rip) {
+            let mut stack = 0_u64;
+            let from = block + offset_of!(Block, host_stack) as u64;
+            let to = block + offset_of!(Block, stopped) as u64;
+            let old = [context.0.Rip, context.0.Rsp];
+            let read = ReadProcessMemory(
+                process,
+                from as *const _,
+                (&raw mut stack).cast(),
+                8,
+                std::ptr::null_mut(),
+            );
+            let bytes = old.map(u64::to_le_bytes).concat();
+            if read != 0 && memory::write_to(process, to, &bytes).is_ok() {
+                context.0.Rip = stop as *const () as u64;
+                context.0.Rsp = stack - 1024;
+                done = SetThreadContext(handle, &context.0) != 0;
+            }
+        }
+        ResumeThread(handle);
+        CloseHandle(handle);
+        done
+    }
+}
+
+/// The parts of the vector registers besides the first: bit of the processor, and place and size
+/// in what `xsave` writes.
+fn parts() -> impl Iterator<Item = (u32, usize, usize)> {
+    [2, 5, 6, 7].into_iter().filter_map(|i| {
+        let answer = std::arch::x86_64::__cpuid_count(13, i);
+        (answer.eax != 0).then_some((i, answer.ebx as usize, answer.eax as usize))
+    })
+}
+
+/// The vector registers in `context`, as `xsave` writes them, with the marks that Linux adds.
+unsafe fn vectors(context: &CONTEXT) -> Vec<u8> {
+    let mut out = vec![0; 576];
+    // SAFETY: the union has the registers in this form, of 512 bytes, and `Locate...` gives
+    // places inside of what follows the context, of the size that it tells.
+    unsafe {
+        let first = (&raw const context.Anonymous.FltSave).cast::<u8>();
+        out[..512].copy_from_slice(std::slice::from_raw_parts(first, 512));
+        let mut mask = 0;
+        let mut there = 3_u64;
+        if context.ContextFlags & CONTEXT_XSTATE_AMD64 == CONTEXT_XSTATE_AMD64
+            && GetXStateFeaturesMask(context, &mut mask) != 0
+        {
+            for (i, place, size) in parts() {
+                let mut length = 0;
+                let from = LocateXStateFeature(context, i, &mut length).cast::<u8>();
+                if mask & 1 << i == 0 || from.is_null() || length as usize != size {
+                    continue;
+                }
+                there |= 1 << i;
+                out.resize(out.len().max(place + size), 0);
+                out[place..place + size].copy_from_slice(std::slice::from_raw_parts(from, size));
+            }
+        }
+        out[512..520].copy_from_slice(&there.to_le_bytes());
+        let size = out.len() as u32;
+        out[464..468].copy_from_slice(&0x4650_5853_u32.to_le_bytes());
+        out[468..472].copy_from_slice(&(size + 4).to_le_bytes());
+        out[472..480].copy_from_slice(&there.to_le_bytes());
+        out[480..484].copy_from_slice(&size.to_le_bytes());
+        out.extend(0x4650_5845_u32.to_le_bytes());
+    }
+    out
+}
+
+fn words(c: &CONTEXT) -> [u64; 18] {
+    [
+        c.R8,
+        c.R9,
+        c.R10,
+        c.R11,
+        c.R12,
+        c.R13,
+        c.R14,
+        c.R15,
+        c.Rdi,
+        c.Rsi,
+        c.Rbp,
+        c.Rbx,
+        c.Rdx,
+        c.Rax,
+        c.Rcx,
+        c.Rsp,
+        c.Rip,
+        u64::from(c.EFlags),
+    ]
+}
+
+/// Deals with the exceptions of the program.
 unsafe extern "system" fn exception(info: *mut EXCEPTION_POINTERS) -> i32 {
     // SAFETY: Windows passes valid pointers.
     let (record, context) = unsafe { (&*(*info).ExceptionRecord, &mut *(*info).ContextRecord) };
-    match record.ExceptionCode {
-        EXCEPTION_BREAKPOINT => {
-            if let Some(detour) = rewrite::trap(context.Rip) {
-                context.Rip = detour;
-                return EXCEPTION_CONTINUE_EXECUTION;
-            }
-        }
-        EXCEPTION_ACCESS_VIOLATION => {
-            // SAFETY: the slot is ours; it is empty in threads that run no program.
-            let block = unsafe { TlsGetValue(slots().block) }.cast::<Block>();
-            // SAFETY: of this same thread, which is not using it now.
-            let pointer = unsafe { block.as_ref() }.map_or(0, |b| b.pointer);
-            let current: u64;
-            // SAFETY: only reads a register, which `prepare` made sure there is.
-            unsafe { asm!("rdfsbase {}", out(reg) current) };
-            // Windows forgot it when another thread had its turn. The program tries again.
-            if pointer != 0 && current != pointer {
-                // SAFETY: Windows does not use this register.
-                unsafe { asm!("wrfsbase {}", in(reg) pointer) };
-                return EXCEPTION_CONTINUE_EXECUTION;
-            }
-        }
-        _ => {}
+    // SAFETY: the slot is ours; it is empty in threads that run no program.
+    let block = unsafe { TlsGetValue(slots().block) }.cast::<Block>();
+    // SAFETY: of this same thread, which is not using it now.
+    let Some(block) = (unsafe { block.as_mut() }) else {
+        return EXCEPTION_CONTINUE_SEARCH;
+    };
+    let code = record.ExceptionCode;
+    let stopped = code == EXCEPTION_BREAKPOINT && context.Rip == stop as *const () as u64;
+    if code == EXCEPTION_BREAKPOINT
+        && let Some(detour) = rewrite::trap(context.Rip)
+    {
+        context.Rip = detour;
+        return EXCEPTION_CONTINUE_EXECUTION;
     }
-    EXCEPTION_CONTINUE_SEARCH
+    if !stopped && !memory::is_of_program(context.Rsp) {
+        // A mistake in this engine.
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    if code == EXCEPTION_ACCESS_VIOLATION {
+        let current: u64;
+        // SAFETY: only reads a register, which `prepare` made sure there is.
+        unsafe { asm!("rdfsbase {}", out(reg) current) };
+        // Windows forgot it when another thread had its turn. The program tries again.
+        if current != block.pointer {
+            // SAFETY: Windows does not use this register.
+            unsafe { asm!("wrfsbase {}", in(reg) block.pointer) };
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+    }
+    let mut state = State {
+        words: words(context),
+        // SAFETY: it is the context of an exception, with all that Windows puts after it.
+        vectors: unsafe { vectors(context) },
+    };
+    let info = if stopped {
+        [state.words[RIP], state.words[RSP]] = block.stopped;
+        None
+    } else {
+        let (signal, kind) = match code {
+            EXCEPTION_ACCESS_VIOLATION => (11, 1),
+            EXCEPTION_ILLEGAL_INSTRUCTION => (4, 2),
+            EXCEPTION_INT_DIVIDE_BY_ZERO | EXCEPTION_INT_OVERFLOW => (8, 1),
+            EXCEPTION_BREAKPOINT | EXCEPTION_SINGLE_STEP => (5, 1),
+            EXCEPTION_PRIV_INSTRUCTION => (11, 128),
+            EXCEPTION_DATATYPE_MISALIGNMENT => (7, 1),
+            _ => return EXCEPTION_CONTINUE_SEARCH,
+        };
+        if code == EXCEPTION_BREAKPOINT {
+            // On Linux it is already after the instruction.
+            state.words[RIP] += 1;
+        }
+        let address = if code == EXCEPTION_ACCESS_VIOLATION {
+            record.ExceptionInformation[1] as u64
+        } else {
+            context.Rip
+        };
+        Some(Info {
+            signal,
+            code: kind,
+            address,
+        })
+    };
+    // Windows has left all this on the stack of the program, where the signal has to write. So
+    // the rest is done from the other stack.
+    block.found = Some((state, info));
+    context.Rip = after_exception as *const () as u64;
+    context.Rsp = block.host_stack;
+    context.Rbx = &raw mut *block as u64;
+    context.EFlags = 0x202;
+    EXCEPTION_CONTINUE_EXECUTION
+}
+
+/// Goes on after an exception, in the stack of Windows. `rbx` is the block.
+#[unsafe(naked)]
+unsafe extern "C" fn after_exception() {
+    naked_asm!(
+        "mov rcx, rbx",
+        "call {deal}",
+        "mov rdx, [rbx + {pointer}]",
+        "wrfsbase rdx",
+        "mov r11, rbx",
+        "jmp {other}",
+        deal = sym deal,
+        pointer = const offset_of!(Block, pointer),
+        other = sym other_way,
+    )
+}
+
+unsafe extern "C" fn deal(block: *mut Block) {
+    // SAFETY: only `after_exception` calls here, with the block of this thread.
+    let block = unsafe { &mut *block };
+    let Some((mut state, info)) = block.found.take() else {
+        std::process::abort();
+    };
+    let goes_on = match info {
+        Some(info) => processes::fault(&mut state, info),
+        None => processes::see_signals(&mut state),
+    };
+    if goes_on {
+        block.restore(&state);
+    } else {
+        block.leave();
+    }
 }

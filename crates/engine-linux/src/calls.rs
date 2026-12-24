@@ -4,8 +4,8 @@ use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
-use crate::Answer;
 use crate::errno::Errno;
 use crate::files::{self, CLOSE_ON_EXEC, Files, READ_WRITE, What, random};
 use crate::kernel::End;
@@ -15,12 +15,13 @@ use crate::rewrite::Codes;
 use crate::shared::kernel;
 use crate::thread::Block;
 use crate::tree::{Id, Kind, Node, Tree, now};
+use crate::{Answer, signals};
 
 /// Stands for the current directory in the place of a descriptor.
 const HERE: i32 = -100;
 
 /// Whether to tell every call on the standard error, to look for mistakes in this engine.
-static TRACE: LazyLock<bool> = LazyLock::new(|| std::env::var_os("SILOBOX_TRACE").is_some());
+pub static TRACE: LazyLock<bool> = LazyLock::new(|| std::env::var_os("SILOBOX_TRACE").is_some());
 
 /// Serves the system call in the registers of `block`.
 pub unsafe extern "C" fn serve(block: *mut Block) {
@@ -32,11 +33,25 @@ pub unsafe extern "C" fn serve(block: *mut Block) {
         let a = [r.rdi, r.rsi, r.rdx, r.r10, r.r8, r.r9];
         // rt_sigreturn: the registers are the ones of before, and nothing else is to be done.
         if number == 15 {
-            let again = kernel(|k| me(k, |p| p.signals.leave(&p.memory, &mut block.registers)));
-            match again {
-                Ok(true) => continue,
-                Ok(false) if processes::has_signals() => processes::deal_with_signals(block, None),
-                Ok(false) => {}
+            let old = kernel(|k| {
+                me(k, |p| {
+                    let (thread, _, memory) = processes::split(p);
+                    signals::leave(&mut thread.mask, memory, block.registers.rsp)
+                })
+            });
+            match old {
+                Ok((state, again)) => {
+                    block.restore(&state);
+                    if again {
+                        // The registers are the ones of the call.
+                        block.go_back();
+                        block.registers.rcx = state.words[signals::RIP];
+                        continue;
+                    }
+                    if processes::has_signals() {
+                        processes::deal_with_signals(block, state, None);
+                    }
+                }
                 Err(_) => processes::finish(block, End::Signal(11)),
             }
             return;
@@ -58,7 +73,8 @@ pub unsafe extern "C" fn serve(block: *mut Block) {
         };
         if processes::has_signals() {
             let call = (answer == Err(Errno::INTR)).then_some(number);
-            processes::deal_with_signals(block, call);
+            let state = block.state();
+            processes::deal_with_signals(block, state, call);
         }
         return;
     }
@@ -66,14 +82,31 @@ pub unsafe extern "C" fn serve(block: *mut Block) {
 
 fn answer(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
     match number {
-        // exit, exit_group
-        60 | 231 => {
+        60 => {
+            processes::end_thread(block, a[0] as u8);
+            Ok(0)
+        }
+        // exit_group
+        231 => {
             processes::finish(block, End::Code(a[0] as u8));
             Ok(0)
         }
         56..=58 => processes::fork(block, number, a),
         59 => processes::exec_call(block, a),
+        131 => kernel(|k| {
+            me(k, |p| {
+                let (thread, _, memory) = processes::split(p);
+                let stack = block.registers.rsp;
+                thread.mask.change_stack(memory, a[0], a[1], stack)
+            })
+        })
+        .map(|()| 0),
         158 => arch_prctl(block, a),
+        // sched_yield
+        24 => {
+            std::thread::yield_now();
+            Ok(0)
+        }
         35 => sleep(0, 0, a[0]),
         230 => sleep(a[0], a[1], a[2]),
         _ => {
@@ -100,8 +133,8 @@ fn answer(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
                     codes: &mut k.codes,
                 }
                 .serve(number, a);
-                process.waits.clear();
-                process.waits.append(&mut process.files.waits);
+                let waits = std::mem::take(&mut process.files.waits);
+                processes::split(process).0.waits = waits;
                 answer
             });
             if answer == Err(Errno::OUTSIDE) {
@@ -171,13 +204,18 @@ fn outside(number: u64, a: [u64; 6]) -> Answer {
     Ok(done)
 }
 
-/// The time in a structure of the program.
-fn time_at(address: u64) -> Result<Duration, Errno> {
-    let (seconds, nanoseconds) = kernel(|k| {
+/// Two numbers of the program.
+pub fn pair_at(address: u64) -> Result<(u64, u64), Errno> {
+    kernel(|k| {
         me(k, |p| {
-            Ok::<_, Errno>((p.memory.number(address)?, p.memory.number(address + 8)?))
+            Ok((p.memory.number(address)?, p.memory.number(address + 8)?))
         })
-    })?;
+    })
+}
+
+/// The time in a structure of the program.
+pub fn time_at(address: u64) -> Result<Duration, Errno> {
+    let (seconds, nanoseconds) = pair_at(address)?;
     if seconds > i64::MAX as u64 || nanoseconds >= 1_000_000_000 {
         return Err(Errno::INVAL);
     }
@@ -210,7 +248,7 @@ fn sleep(clock: u64, flags: u64, address: u64) -> Answer {
 }
 
 /// What a clock says, in seconds and nanoseconds.
-fn clock_time(clock: u64) -> Result<(i64, u32), Errno> {
+pub fn clock_time(clock: u64) -> Result<(i64, u32), Errno> {
     match clock {
         // The time of day, also the coarse one and the one of the calendar.
         0 | 5 | 11 => Ok(now()),
@@ -227,6 +265,17 @@ fn clock_time(clock: u64) -> Result<(i64, u32), Errno> {
         }
         _ => Err(Errno::INVAL),
     }
+}
+
+/// The memory of the computer, all and free, in bytes.
+pub fn physical_memory() -> (u64, u64) {
+    let mut status = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: the structure says its size.
+    unsafe { GlobalMemoryStatusEx(&mut status) };
+    (status.ullTotalPhys, status.ullAvailPhys)
 }
 
 /// Writes a structure of numbers of several sizes.
@@ -693,8 +742,62 @@ impl Call<'_> {
                 self.memory.unmap(a[0]..end).map(|()| 0)
             }
             12 => Ok(self.memory.brk(a[0])),
-            // sigaltstack: handlers run on the normal one.
-            131 => Ok(0),
+            // mremap
+            25 => self.memory.resize(a[0], a[1], a[2], a[3] & 1 != 0),
+            // madvise, when it says that the contents are not needed.
+            28 if a[2] == 4 => {
+                let end = a[0].checked_add(crate::memory::pages(a[1])?);
+                self.memory
+                    .renew(a[0]..end.ok_or(Errno::INVAL)?)
+                    .map(|()| 0)
+            }
+            // prctl: the names of the threads, and little else that matters.
+            157 => match a[0] {
+                15 | 4 | 38 | 23 | 36 | 1 => Ok(0),
+                3 => Ok(1),
+                _ => Err(Errno::INVAL),
+            },
+            204 => {
+                let count = std::thread::available_parallelism().map_or(1, |n| n.get());
+                let mut mask = vec![0_u8; 8 * count.div_ceil(64)];
+                if (a[1] as usize) < mask.len() {
+                    return Err(Errno::INVAL);
+                }
+                (0..count).for_each(|i| mask[i / 8] |= 1 << (i % 8));
+                self.put(a[2], &mask)?;
+                Ok(mask.len() as u64)
+            }
+            // sched_setaffinity, sched_setparam, sched_setscheduler, mlock and its family,
+            // setpriority
+            203 | 142 | 144 | 149..=152 | 141 | 325 => Ok(0),
+            // sched_getparam, sched_getscheduler, getpriority, sched_get_priority_max, _min
+            143 => self.put(a[1], &[0; 4]),
+            145 | 146 | 147 => Ok(0),
+            140 => Ok(20),
+            309 => {
+                for address in [a[0], a[1]] {
+                    if address != 0 {
+                        self.put(address, &[0; 4])?;
+                    }
+                }
+                Ok(0)
+            }
+            // getrusage, times
+            98 => self.put(a[1], &[0; 144]),
+            100 => {
+                if a[0] != 0 {
+                    self.put(a[0], &[0; 32])?;
+                }
+                let (seconds, nanoseconds) = clock_time(1)?;
+                Ok(seconds.cast_unsigned() * 100 + u64::from(nanoseconds) / 10_000_000)
+            }
+            99 => {
+                let (total, free) = physical_memory();
+                let seconds = clock_time(1)?.0.cast_unsigned();
+                let info = Structure::default().u64(seconds).u64(0).u64(0).u64(0);
+                let info = info.u64(total).u64(free).u64(0).u64(0).u64(0).u64(0);
+                self.put(a[0], &info.u64(1).u64(0).u64(0).u32(1).zeros(112).0)
+            }
             22 | 293 => {
                 let flags = if number == 22 { 0 } else { a[1] as u32 };
                 let (reader, writer) = self.files.pipe(self.tree, flags)?;
@@ -710,8 +813,8 @@ impl Call<'_> {
             // access, faccessat, faccessat2
             21 => self.find(HERE, a[0], true).map(|_| 0),
             269 | 439 => self.find(a[0], a[1], true).map(|_| 0),
-            // sched_yield, madvise, fsync, fdatasync, flock, fadvise64
-            24 | 28 | 74 | 75 | 73 | 221 => Ok(0),
+            // madvise, fsync, fdatasync, flock, fadvise64
+            28 | 74 | 75 | 73 | 221 => Ok(0),
             32 => self.files.copy(a[0], 0, false),
             33 => self.files.copy_to(self.tree, a[0], a[1], false),
             292 if a[0] == a[1] => Err(Errno::INVAL),

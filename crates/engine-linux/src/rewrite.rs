@@ -9,7 +9,7 @@ use std::sync::{Mutex, PoisonError};
 
 use iced_x86::{
     BlockEncoder, BlockEncoderOptions, Code, Decoder, DecoderOptions, FlowControl, Instruction,
-    InstructionBlock, OpKind, Register,
+    InstructionBlock, InstructionInfoFactory, MemoryOperand, OpKind, Register,
 };
 
 use crate::thread;
@@ -160,7 +160,7 @@ pub fn plan(code: &[u8], base: u64) -> Option<Plan> {
         if instruction.op0_kind() == OpKind::NearBranch64 {
             targets.push(instruction.near_branch64());
         }
-        if instruction.code() == Code::Syscall {
+        if instruction.code() == Code::Syscall || uses_thread(&instruction) {
             calls.push(list.len());
         } else if loads_pointer(&instruction) {
             pointers.push(instruction.ip());
@@ -176,10 +176,14 @@ pub fn plan(code: &[u8], base: u64) -> Option<Plan> {
     let mut taken = base;
     let sites = calls
         .into_iter()
-        .map(|at| {
+        .filter_map(|at| {
             let site = surround(&list, at, taken, &is_target);
+            // Too short to change. The processor does it, as long as Windows does not forget.
+            if site.call.code() != Code::Syscall && ((site.end() - site.start()) as usize) < JUMP {
+                return None;
+            }
             taken = site.end();
-            site
+            Some(site)
         })
         .collect();
     Some(Plan {
@@ -201,12 +205,82 @@ fn loads_pointer(i: &Instruction) -> bool {
         && i.len() == 9
 }
 
+/// Whether it uses the memory of the thread, in a way that can be changed. Windows forgets where
+/// that is each time that another thread has its turn. The fault that follows would be enough to
+/// put it right, but Windows writes some kilobytes on the stack for it, and programs in Go have
+/// stacks with less than that.
+fn uses_thread(i: &Instruction) -> bool {
+    let is_wide = |r: Register| r == Register::None || r.is_gpr64();
+    i.segment_prefix() == Register::FS
+        && !loads_pointer(i)
+        && (0..i.op_count()).any(|n| i.op_kind(n) == OpKind::Memory)
+        && i.flow_control() == FlowControl::Next
+        && is_wide(i.memory_base())
+        && is_wide(i.memory_index())
+        && !i.is_vsib()
+}
+
+/// The same instruction, with the address of the thread from where Windows does not touch it.
+/// Neither the flags nor the stack can change.
+fn without_segment(i: &Instruction, address: u64) -> Option<Vec<u8>> {
+    let mut factory = InstructionInfoFactory::new();
+    let info = factory.info(i);
+    let used: Vec<_> = info
+        .used_registers()
+        .iter()
+        .map(|r| r.register().full_register())
+        .collect();
+    let free = [
+        Register::RAX,
+        Register::RCX,
+        Register::RDX,
+        Register::RSI,
+        Register::RDI,
+        Register::R8,
+        Register::R9,
+        Register::R10,
+        Register::R11,
+    ]
+    .into_iter()
+    .find(|r| !used.contains(r))?;
+    let slot = |out: &mut Vec<u8>, operation: u8, place: u32| {
+        let number = free.number() as u8;
+        out.extend([0x65, 0x48 | (number >> 3) << 2, operation]);
+        out.extend([0x04 | (number & 7) << 3, 0x25]);
+        out.extend(place.to_le_bytes());
+    };
+    let mut out = Vec::new();
+    slot(&mut out, 0x89, thread::scratch_slot());
+    slot(&mut out, 0x8b, thread::pointer_slot());
+    let mut list = Vec::new();
+    let mut new = *i;
+    new.set_segment_prefix(Register::None);
+    let base = i.memory_base();
+    if base != Register::None {
+        let both = MemoryOperand::with_base_index(free, base);
+        let both = if base == Register::RSP {
+            MemoryOperand::with_base_index(base, free)
+        } else {
+            both
+        };
+        list.push(Instruction::with2(Code::Lea_r64_m, free, both).ok()?);
+    }
+    new.set_memory_base(free);
+    // In 64 bits this means a displacement of 32.
+    new.set_memory_displ_size(8);
+    list.push(new);
+    // Relative addresses are not possible with this segment, so the place does not matter.
+    out.extend(moved(&list, address + out.len() as u64)?);
+    slot(&mut out, 0x8b, thread::scratch_slot());
+    Some(out)
+}
+
 /// Whether the instruction does the same somewhere else and lets the next one run.
 fn can_move(i: &Instruction) -> bool {
     !i.is_invalid()
         && i.flow_control() == FlowControl::Next
         && i.code() != Code::Syscall
-        && !loads_pointer(i)
+        && i.segment_prefix() != Register::FS
 }
 
 /// Takes instructions around the call until a jump fits. No jump may lead to the middle.
@@ -266,7 +340,12 @@ impl Plan {
         for site in &self.sites {
             let start = detours + out.len() as u64;
             out.extend(moved(&site.before, start)?);
-            thread::write_call(&mut out);
+            if site.call.code() == Code::Syscall {
+                thread::write_call(&mut out);
+            } else {
+                let here = detours + out.len() as u64;
+                out.extend(without_segment(&site.call, here)?);
+            }
             let after = detours + out.len() as u64;
             out.extend(moved(&site.after, after)?);
             let here = detours + out.len() as u64;
@@ -352,6 +431,26 @@ mod tests {
         let out = plan.apply(&mut code, 0x5000).unwrap();
         let moved = Decoder::with_ip(64, &out, 0x5000, DecoderOptions::NONE).decode();
         assert_eq!(moved.memory_displacement64(), BASE + 7 + 0x10);
+    }
+
+    #[test]
+    fn what_belongs_to_the_thread_goes_through_a_detour() {
+        // mov rcx, fs:[-8]; add [fs:rax+0x10], ecx; ret
+        let mut code = [
+            0x64, 0x48, 0x8b, 0x0c, 0x25, 0xf8, 0xff, 0xff, 0xff, 0x64, 1, 0x48, 0x10, 0xc3,
+        ];
+        let plan = plan(&code, BASE).unwrap();
+        // The second is too short, and what follows it cannot move.
+        assert_eq!(plan.sites.len(), 1);
+        let out = plan.apply(&mut code, 0x5000).unwrap();
+        let list: Vec<_> = Decoder::with_ip(64, &out, 0x5000, DecoderOptions::NONE)
+            .iter()
+            .collect();
+        assert_eq!(list.len(), 5);
+        assert_eq!(list[2].memory_base(), Register::RAX);
+        assert_eq!(list[2].memory_displacement64(), -8_i64 as u64);
+        assert_eq!(list[2].op0_register(), Register::RCX);
+        assert_eq!(list[4].near_branch64(), BASE + 9);
     }
 
     #[test]

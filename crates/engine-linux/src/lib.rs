@@ -11,6 +11,7 @@ mod calls;
 mod elf;
 mod errno;
 mod files;
+mod futex;
 mod kernel;
 mod memory;
 mod processes;
@@ -20,7 +21,9 @@ mod signals;
 mod thread;
 mod tree;
 
+use std::collections::BTreeMap;
 use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::System::Threading::{GetCurrentProcessId, INFINITE, WaitForSingleObject};
@@ -29,9 +32,9 @@ pub use tree::Tree;
 
 use crate::errno::Errno;
 use crate::files::Files;
-use crate::kernel::{End, Job, Key, Process, SPARE, SUPERVISOR, Slot};
+use crate::kernel::{End, Job, Key, Process, SPARE, SUPERVISOR, Slot, Thread};
 use crate::memory::Memory;
-use crate::shared::{SLOTS, kernel};
+use crate::shared::{EVENTS, SLOTS, kernel};
 use crate::signals::Signals;
 
 /// What a system call answers: a number, or an error.
@@ -126,6 +129,7 @@ pub fn run(
     kernel(|k| {
         k.slots.resize_with(SLOTS, Slot::default);
         k.thread_slots = thread::slot_numbers();
+        k.events = (SLOTS..EVENTS).collect();
         fill(&mut k.tree)
     })?;
     let mut workers = Workers {
@@ -139,6 +143,7 @@ pub fn run(
         let ended = kernel(|k| {
             if !started && let Some(slot) = k.take_idle() {
                 started = true;
+                let number = k.number();
                 let first = Process {
                     memory: Memory::new(low),
                     files: Files::new(),
@@ -147,10 +152,17 @@ pub fn run(
                     group: 1,
                     session: 1,
                     slot,
-                    waits: Vec::new(),
+                    threads: BTreeMap::from([(
+                        number,
+                        Thread {
+                            event: slot,
+                            ..Thread::default()
+                        },
+                    )]),
+                    alarm: None,
                     ended: None,
                 };
-                let number = k.add(first);
+                k.processes.insert(number, first);
                 let job = Job::Exec {
                     path: program.path.clone(),
                     arguments: program.arguments.clone(),
@@ -166,9 +178,16 @@ pub fn run(
             Some(End::Signal(signal)) => return Ok(128 + signal as i32),
             None => {}
         }
+        let mut time = Duration::from_millis(50);
+        if let Some(next) = processes::alarms() {
+            time = time.min(next.saturating_duration_since(Instant::now()));
+        }
+        if processes::interrupt() {
+            time = time.min(Duration::from_millis(1));
+        }
         // From time to time, to see those that ended without saying.
         // SAFETY: the handle is never closed.
-        unsafe { WaitForSingleObject(shared::event(SUPERVISOR), 50) };
+        unsafe { WaitForSingleObject(shared::event(SUPERVISOR), time.as_millis() as u32) };
     }
 }
 
@@ -231,6 +250,7 @@ pub fn worker(arguments: &[String]) -> Result<(), String> {
                 thread::run((*registers).clone(), pointer)?;
             }
         }
+        processes::wait_for_threads();
         // Whoever waits for the process already knows. Now this one gets ready for the next.
         if let Some(mut memory) = kernel(|k| k.slots[slot].left.take()) {
             memory

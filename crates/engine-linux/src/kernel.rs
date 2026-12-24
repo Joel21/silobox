@@ -1,12 +1,13 @@
 //! The state of a container: its files and its processes.
 
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
 use crate::files::Files;
 use crate::memory::Memory;
 use crate::rewrite::Codes;
-use crate::shared;
-use crate::signals::{CHILD, Signals};
+use crate::shared::{self, SLOTS};
+use crate::signals::{CHILD, Mask, Signals};
 use crate::thread::Registers;
 use crate::tree::Tree;
 
@@ -24,6 +25,8 @@ pub enum Key {
     Child(u32),
     /// A process of Windows with nothing to do.
     Worker,
+    /// A signal, even a blocked one.
+    Signal,
     /// The program of this process, which started with `vfork`, to be another one or to end.
     Released(u32),
 }
@@ -60,6 +63,23 @@ pub enum Job {
     },
 }
 
+/// A thread of Linux.
+#[derive(Debug, Default)]
+pub struct Thread {
+    /// Its number in Windows. 0 until it starts.
+    pub windows: u32,
+    /// The event that wakes it.
+    pub event: usize,
+    /// Where its [`crate::thread::Block`] is.
+    pub block: u64,
+    /// What it waits for.
+    pub waits: Vec<Key>,
+    /// What it does with signals.
+    pub mask: Mask,
+    /// Address to clear when it ends.
+    pub clear: u64,
+}
+
 /// A process of Linux.
 pub struct Process {
     /// Its memory.
@@ -76,8 +96,10 @@ pub struct Process {
     pub session: u32,
     /// The process of Windows that runs it.
     pub slot: usize,
-    /// What it waits for.
-    pub waits: Vec<Key>,
+    /// Its threads.
+    pub threads: BTreeMap<u32, Thread>,
+    /// When SIGALRM comes, and how often after that.
+    pub alarm: Option<(Instant, Duration)>,
     /// Set when it has ended and its parent does not know yet.
     pub ended: Option<End>,
 }
@@ -109,7 +131,11 @@ pub struct Kernel {
     /// How many are starting.
     pub starting: usize,
     /// What [`crate::thread::slot_numbers`] says in the first process.
-    pub thread_slots: (u32, u32),
+    pub thread_slots: [u64; 4],
+    /// Events that no thread has.
+    pub events: Vec<usize>,
+    /// Threads that may be calculating and have a signal, for the supervisor to stop them.
+    pub interrupts: Vec<(u32, u32)>,
     /// Last number given to a process.
     pub last: u32,
 }
@@ -118,22 +144,61 @@ impl Kernel {
     /// Wakes the processes that wait for any of these.
     pub fn wake(&self, keys: &[Key]) {
         for process in self.processes.values() {
-            if process.waits.iter().any(|k| keys.contains(k)) {
-                shared::wake(process.slot);
+            for thread in process.threads.values() {
+                if thread.waits.iter().any(|k| keys.contains(k)) {
+                    shared::wake(thread.event);
+                }
             }
         }
     }
 
-    /// Adds a process and returns its number.
-    pub fn add(&mut self, process: Process) -> u32 {
+    /// A number for a new process or thread.
+    pub fn number(&mut self) -> u32 {
         loop {
             self.last = self.last % 0x3f_ffff + 1;
             if !self.processes.contains_key(&self.last) {
                 break;
             }
         }
-        self.processes.insert(self.last, process);
         self.last
+    }
+
+    /// Leaves a signal for a process, or for one of its threads, and makes it be seen.
+    pub fn raise(&mut self, number: u32, thread: Option<u32>, signal: u32) {
+        let Some(process) = self.processes.get_mut(&number) else {
+            return;
+        };
+        let Process {
+            threads, signals, ..
+        } = process;
+        let target = thread.or_else(|| {
+            let ready = threads
+                .iter()
+                .filter(|(_, t)| Signals::takes(&t.mask, signal));
+            // Better one that waits.
+            ready
+                .max_by_key(|(_, t)| !t.waits.is_empty())
+                .map(|(&n, _)| n)
+        });
+        for thread in threads.values() {
+            if thread.waits.contains(&Key::Signal) {
+                shared::wake(thread.event);
+            }
+        }
+        let mask = thread
+            .and_then(|n| threads.get_mut(&n))
+            .map(|t| &mut t.mask);
+        signals.raise(mask, signal);
+        if let Some(number_of_thread) = target
+            && let Some(thread) = threads.get(&number_of_thread)
+            && signals.any(&thread.mask)
+        {
+            shared::wake(thread.event);
+            if thread.waits.is_empty() {
+                self.interrupts.push((number, number_of_thread));
+                shared::wake(SUPERVISOR);
+            }
+        }
     }
 
     /// Takes a process of Windows that has nothing to do, and asks for more if few are left.
@@ -154,7 +219,11 @@ impl Kernel {
             return;
         }
         process.ended = Some(end);
-        process.waits.clear();
+        for thread in std::mem::take(&mut process.threads).into_values() {
+            if thread.event >= SLOTS {
+                self.events.push(thread.event);
+            }
+        }
         let empty = process.memory.empty();
         self.slots[process.slot].left = Some(std::mem::replace(&mut process.memory, empty));
         process.files.close_all(&mut self.tree);
@@ -179,9 +248,8 @@ impl Kernel {
             .is_none_or(|p| p.ended.is_some() || p.signals.forgets_children());
         if ignored && number != 1 {
             self.processes.remove(&number);
-        } else if let Some(parent) = self.processes.get_mut(&parent) {
-            parent.signals.raise(CHILD);
-            shared::wake(parent.slot);
+        } else {
+            self.raise(parent, None, CHILD);
         }
         self.wake(&keys);
         if number == 1 {

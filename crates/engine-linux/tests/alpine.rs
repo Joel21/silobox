@@ -20,7 +20,13 @@ fn guest(path: &str, arguments: Vec<String>) -> Result<i32, String> {
         let file = File::open(path).map_err(|e| e.to_string())?;
         tree.add_tar(flate2::read::GzDecoder::new(file))
             .map_err(|e| e.to_string())?;
-        tree.add_devices()
+        tree.add_devices()?;
+        // To try other programs by hand: a tar with more files.
+        if let Ok(more) = std::env::var("SILOBOX_MORE") {
+            let file = File::open(more).map_err(|e| e.to_string())?;
+            tree.add_tar(file).map_err(|e| e.to_string())?;
+        }
+        Ok(())
     };
     run(fill, &program)
 }

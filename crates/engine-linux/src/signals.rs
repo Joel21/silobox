@@ -1,34 +1,70 @@
 //! Signals.
 //!
-//! They reach a program when it comes out of a system call. One that is calculating gets them at
-//! its next call.
+//! They reach a thread when it comes out of a system call, when it does something wrong, or, if
+//! it is calculating, because the supervisor makes it stop.
 
 use crate::errno::Errno;
 use crate::memory::Memory;
-use crate::thread::Registers;
 
 /// The one that a parent gets when a child ends.
 pub const CHILD: u32 = 17;
 /// The one for writing to a pipe that nobody reads.
 pub const PIPE: u32 = 13;
+/// The one that timers send.
+pub const ALARM: u32 = 14;
 const KILL: u32 = 9;
 const STOP: u32 = 19;
 
 const IGNORE: u64 = 1;
 const NO_WAIT: u64 = 2;
+const ON_STACK: u64 = 0x0800_0000;
 const RESTART: u64 = 0x1000_0000;
-const ONCE: u64 = 0x8000_0000;
 const NO_DEFER: u64 = 0x4000_0000;
+const ONCE: u64 = 0x8000_0000;
 /// Marks a call to be made again, in a field of the frame that Linux does not use.
 const AGAIN: u64 = 0x7369_6c6f_626f_7801;
 
 /// Sizes of what goes to the stack of the program.
 const CONTEXT: usize = 304;
 const FRAME: usize = 8 + CONTEXT + 128;
-/// In the context: the registers, the mark and the blocked signals.
+/// In the context: the other stack, the registers, where the vectors are, the mark and the
+/// blocked signals.
+const STACK: usize = 16;
 const REGISTERS: usize = 40;
+const VECTORS: usize = REGISTERS + 23 * 8;
 const MARK: usize = REGISTERS + 24 * 8;
 const BLOCKED: usize = 296;
+/// The largest set of vector registers.
+const MOST_VECTORS: u64 = 2696;
+
+/// Everything that the processor has for a thread, with the general registers in the order of
+/// the frame that Linux makes.
+#[derive(Debug, Clone, Default)]
+pub struct State {
+    /// r8 to r15, rdi, rsi, rbp, rbx, rdx, rax, rcx, rsp, rip and the flags.
+    pub words: [u64; 18],
+    /// As `xsave` leaves them. Nothing if they do not matter.
+    pub vectors: Vec<u8>,
+}
+
+/// Places in [`State::words`].
+pub const RDI: usize = 8;
+pub const RSI: usize = 9;
+pub const RDX: usize = 12;
+pub const RAX: usize = 13;
+pub const RSP: usize = 15;
+pub const RIP: usize = 16;
+
+/// What a signal tells about its cause.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Info {
+    /// The signal.
+    pub signal: u32,
+    /// The kind of cause.
+    pub code: i32,
+    /// The address that was wrong.
+    pub address: u64,
+}
 
 /// What to do with a signal: the numbers of `rt_sigaction`.
 #[derive(Debug, Default, Clone, Copy)]
@@ -43,11 +79,20 @@ struct Action {
 #[derive(Debug, Clone)]
 pub struct Signals {
     actions: [Action; 65],
-    /// A bit for each, from signal 1.
+    /// Signals for any of its threads: a bit for each, from signal 1.
+    pending: u64,
+}
+
+/// What a thread does with signals.
+#[derive(Debug, Clone, Default)]
+pub struct Mask {
+    /// The ones that wait.
     pub blocked: u64,
     pending: u64,
-    /// What was blocked before `rt_sigsuspend`.
+    /// What was blocked before a call that changes it only while it waits.
     before: Option<u64>,
+    /// Another stack for the handlers: where it starts and its size.
+    stack: (u64, u64),
 }
 
 /// What comes next.
@@ -65,14 +110,108 @@ fn bit(signal: u32) -> u64 {
     1 << (signal - 1)
 }
 
+/// The signals that cannot be blocked.
+const ALWAYS: u64 = 1 << (KILL - 1) | 1 << (STOP - 1);
+
 impl Default for Signals {
     fn default() -> Self {
         Self {
             actions: [Action::default(); 65],
-            blocked: 0,
             pending: 0,
-            before: None,
         }
+    }
+}
+
+impl Mask {
+    /// What a new thread starts with.
+    pub fn child(&self) -> Self {
+        Self {
+            blocked: self.blocked,
+            ..Self::default()
+        }
+    }
+
+    /// What a child process starts with: also the other stack, as its memory is the same.
+    pub fn fork(&self) -> Self {
+        Self {
+            stack: self.stack,
+            ..self.child()
+        }
+    }
+
+    /// Changes the blocked signals while a call waits.
+    pub fn suspend(&mut self, blocked: u64) {
+        self.before = Some(self.blocked);
+        self.blocked = blocked & !ALWAYS;
+    }
+
+    /// Undoes [`Mask::suspend`], if no handler did.
+    pub fn resume(&mut self) {
+        if let Some(before) = self.before.take() {
+            self.blocked = before;
+        }
+    }
+
+    /// `rt_sigprocmask`.
+    pub fn block(
+        &mut self,
+        memory: &mut Memory,
+        how: u64,
+        new: u64,
+        old: u64,
+    ) -> Result<(), Errno> {
+        let before = self.blocked;
+        if new != 0 {
+            let set = memory.number(new)?;
+            let all = match how {
+                0 => before | set,
+                1 => before & !set,
+                2 => set,
+                _ => return Err(Errno::INVAL),
+            };
+            self.blocked = all & !ALWAYS;
+        }
+        if old != 0 {
+            memory.put(old, &before.to_le_bytes())?;
+        }
+        Ok(())
+    }
+
+    fn is_on_stack(&self, stack: u64) -> bool {
+        stack.wrapping_sub(self.stack.0) <= self.stack.1 && self.stack.1 != 0
+    }
+
+    /// `sigaltstack`. `at` is where the thread is in its stack.
+    pub fn change_stack(
+        &mut self,
+        memory: &mut Memory,
+        new: u64,
+        old: u64,
+        at: u64,
+    ) -> Result<(), Errno> {
+        const DISABLED: u64 = 2;
+        let flags = match self.stack.1 {
+            0 => DISABLED,
+            _ => u64::from(self.is_on_stack(at)),
+        };
+        let before = [self.stack.0, flags, self.stack.1];
+        if new != 0 {
+            if flags == 1 {
+                return Err(Errno::PERM);
+            }
+            let size = memory.number(new + 16)?;
+            self.stack = if memory.number(new + 8)? & DISABLED != 0 {
+                (0, 0)
+            } else if size < 2048 {
+                return Err(Errno::NOMEM);
+            } else {
+                (memory.number(new)?, size)
+            };
+        }
+        if old != 0 {
+            memory.put(old, &before.map(u64::to_le_bytes).concat())?;
+        }
+        Ok(())
     }
 }
 
@@ -93,31 +232,41 @@ impl Signals {
         action.handler == IGNORE || action.flags & NO_WAIT != 0
     }
 
-    /// Leaves a signal for the process.
-    pub fn raise(&mut self, signal: u32) {
+    /// Leaves a signal for a thread, or for any of the process.
+    pub fn raise(&mut self, thread: Option<&mut Mask>, signal: u32) {
         if !self.is_ignored(signal) {
-            self.pending |= bit(signal);
+            match thread {
+                Some(mask) => mask.pending |= bit(signal),
+                None => self.pending |= bit(signal),
+            }
         }
     }
 
-    /// Whether a signal ends the process at once.
-    pub fn ends_with(&self, signal: u32) -> bool {
+    /// Whether a signal ends the process if a thread with this mask gets it.
+    pub fn ends_with(&self, mask: &Mask, signal: u32) -> bool {
         signal == KILL
             || self.actions[signal as usize].handler == 0
                 && !self.is_ignored(signal)
-                && self.blocked & bit(signal) == 0
+                && mask.blocked & bit(signal) == 0
     }
 
-    /// Whether there is a signal to deal with.
-    pub fn any(&self) -> bool {
-        self.pending & !self.blocked != 0
+    /// Whether there is a signal for a thread to deal with.
+    pub fn any(&self, mask: &Mask) -> bool {
+        (self.pending | mask.pending) & !mask.blocked != 0
     }
 
-    /// Takes the next signal to deal with.
-    pub fn next(&mut self) -> Next {
-        while self.any() {
-            let signal = (self.pending & !self.blocked).trailing_zeros() + 1;
+    /// Whether a thread would take a signal now.
+    pub fn takes(mask: &Mask, signal: u32) -> bool {
+        mask.blocked & bit(signal) == 0
+    }
+
+    /// Takes the next signal for a thread to deal with.
+    pub fn next(&mut self, mask: &mut Mask) -> Next {
+        while self.any(mask) {
+            let ready = (self.pending | mask.pending) & !mask.blocked;
+            let signal = ready.trailing_zeros() + 1;
             self.pending &= !bit(signal);
+            mask.pending &= !bit(signal);
             if self.is_ignored(signal) {
                 continue;
             }
@@ -128,6 +277,23 @@ impl Signals {
             };
         }
         Next::Nothing
+    }
+
+    /// Takes one of `wanted` that has come, for `rt_sigtimedwait`.
+    pub fn take(&mut self, mask: &mut Mask, wanted: u64) -> Option<u32> {
+        let ready = (self.pending | mask.pending) & wanted;
+        if ready == 0 {
+            return None;
+        }
+        let signal = ready.trailing_zeros() + 1;
+        self.pending &= !bit(signal);
+        mask.pending &= !bit(signal);
+        Some(signal)
+    }
+
+    /// Whether a thread can deal with a mistake of its own: nobody else can.
+    pub fn handles(&self, mask: &Mask, signal: u32) -> bool {
+        self.actions[signal as usize].handler > IGNORE && Self::takes(mask, signal)
     }
 
     /// `rt_sigaction`.
@@ -169,31 +335,6 @@ impl Signals {
         Ok(())
     }
 
-    /// `rt_sigprocmask`.
-    pub fn block(
-        &mut self,
-        memory: &mut Memory,
-        how: u64,
-        new: u64,
-        old: u64,
-    ) -> Result<(), Errno> {
-        let before = self.blocked;
-        if new != 0 {
-            let set = memory.number(new)?;
-            let all = match how {
-                0 => before | set,
-                1 => before & !set,
-                2 => set,
-                _ => return Err(Errno::INVAL),
-            };
-            self.blocked = all & !(bit(KILL) | bit(STOP));
-        }
-        if old != 0 {
-            memory.put(old, &before.to_le_bytes())?;
-        }
-        Ok(())
-    }
-
     /// What a child starts with.
     pub fn fork(&self) -> Self {
         Self {
@@ -207,12 +348,6 @@ impl Signals {
         self.pending |= bit(KILL);
     }
 
-    /// Changes the blocked signals until one comes.
-    pub fn suspend(&mut self, blocked: u64) {
-        self.before = Some(self.blocked);
-        self.blocked = blocked & !(bit(KILL) | bit(STOP));
-    }
-
     /// What is left for the next program: only what was ignored.
     pub fn exec(&mut self) {
         for action in &mut self.actions {
@@ -223,94 +358,94 @@ impl Signals {
         }
     }
 
-    /// Makes the program go to the handler of `signal`. `call` is the number of the call that the
+    /// Makes a thread go to the handler of a signal: writes on its stack what it has now, and
+    /// changes it for what the handler has to find. `call` is the number of the call that the
     /// signal interrupted, to make it again if the program wants.
     pub fn enter(
         &mut self,
+        mask: &mut Mask,
         memory: &mut Memory,
-        registers: &mut Registers,
-        signal: u32,
+        state: &mut State,
+        info: Info,
         call: Option<u64>,
     ) -> Result<(), Errno> {
-        let action = self.actions[signal as usize];
-        let r = registers.clone();
+        let action = self.actions[info.signal as usize];
         let again = call.filter(|_| action.flags & RESTART != 0);
-        let at = ((r.rsp - 128 - FRAME as u64) & !15) - 8;
+        let old = state.words[RSP];
+        let mut top = old.wrapping_sub(128);
+        let is_on_stack = mask.is_on_stack(old);
+        if action.flags & ON_STACK != 0 && mask.stack.1 != 0 && !is_on_stack {
+            top = mask.stack.0 + mask.stack.1;
+        }
+        let vectors = if state.vectors.is_empty() {
+            0
+        } else {
+            top = top.wrapping_sub(state.vectors.len() as u64) & !63;
+            memory.put(top, &state.vectors)?;
+            top
+        };
+        let at = (top.wrapping_sub(FRAME as u64) & !15).wrapping_sub(8);
         let mut frame = vec![0; FRAME];
         let mut put = |place: usize, value: u64| {
             frame[place..place + 8].copy_from_slice(&value.to_le_bytes());
         };
         put(0, action.restorer);
-        let all = [
-            r.r8,
-            r.r9,
-            r.r10,
-            0x202,
-            r.r12,
-            r.r13,
-            r.r14,
-            r.r15,
-            r.rdi,
-            r.rsi,
-            r.rbp,
-            r.rbx,
-            r.rdx,
-            again.unwrap_or(r.rax),
-            r.rcx,
-            r.rsp,
-            r.rcx,
-            0x202,
-        ];
-        for (i, value) in all.into_iter().enumerate() {
+        for (i, &value) in state.words.iter().enumerate() {
             put(8 + REGISTERS + i * 8, value);
         }
-        put(8 + MARK, if again.is_some() { AGAIN } else { 0 });
-        put(8 + BLOCKED, self.before.take().unwrap_or(self.blocked));
-        put(8 + CONTEXT, u64::from(signal));
+        if let Some(number) = again {
+            put(8 + REGISTERS + RAX * 8, number);
+            put(8 + MARK, AGAIN);
+        }
+        put(8 + STACK, mask.stack.0);
+        put(8 + STACK + 8, u64::from(is_on_stack));
+        put(8 + STACK + 16, mask.stack.1);
+        put(8 + VECTORS, vectors);
+        // The address again, as the processor tells it.
+        put(8 + REGISTERS + 22 * 8, info.address);
+        put(8 + BLOCKED, mask.before.take().unwrap_or(mask.blocked));
+        put(8 + CONTEXT, u64::from(info.signal));
+        put(8 + CONTEXT + 8, u64::from(info.code as u32));
+        put(8 + CONTEXT + 16, info.address);
         memory.put(at, &frame)?;
-        self.blocked |= action.blocked & !(bit(KILL) | bit(STOP));
+        mask.blocked |= action.blocked & !ALWAYS;
         if action.flags & NO_DEFER == 0 {
-            self.blocked |= bit(signal);
+            mask.blocked |= bit(info.signal);
         }
         if action.flags & ONCE != 0 {
-            self.actions[signal as usize].handler = 0;
+            self.actions[info.signal as usize].handler = 0;
         }
-        registers.rdi = u64::from(signal);
-        registers.rsi = at + 8 + CONTEXT as u64;
-        registers.rdx = at + 8;
-        registers.rax = 0;
-        registers.rcx = action.handler;
-        registers.rsp = at;
+        state.words[RDI] = u64::from(info.signal);
+        state.words[RSI] = at + 8 + CONTEXT as u64;
+        state.words[RDX] = at + 8;
+        state.words[RAX] = 0;
+        state.words[RIP] = action.handler;
+        state.words[RSP] = at;
         Ok(())
     }
+}
 
-    /// `rt_sigreturn`: goes back to where the signal came. Returns whether the call that was
-    /// interrupted has to be made again.
-    pub fn leave(&mut self, memory: &Memory, registers: &mut Registers) -> Result<bool, Errno> {
-        // The handler took the address of the restorer when it returned.
-        let context = registers.rsp;
-        let get = |place: usize| memory.number(context + place as u64);
-        let word = |i: usize| get(REGISTERS + i * 8);
-        *registers = Registers {
-            r8: word(0)?,
-            r9: word(1)?,
-            r10: word(2)?,
-            r12: word(4)?,
-            r13: word(5)?,
-            r14: word(6)?,
-            r15: word(7)?,
-            rdi: word(8)?,
-            rsi: word(9)?,
-            rbp: word(10)?,
-            rbx: word(11)?,
-            rdx: word(12)?,
-            rax: word(13)?,
-            rsp: word(15)?,
-            rcx: word(16)?,
-        };
-        self.blocked = get(BLOCKED)? & !(bit(KILL) | bit(STOP));
-        Ok(get(MARK)? == AGAIN)
+/// `rt_sigreturn`: what a thread had when the signal came. `stack` is where the handler left the
+/// stack. Tells too whether the call that was interrupted has to be made again.
+pub fn leave(mask: &mut Mask, memory: &Memory, stack: u64) -> Result<(State, bool), Errno> {
+    // The handler took the address of the restorer when it returned.
+    let get = |place: usize| memory.number(stack + place as u64);
+    let mut state = State::default();
+    for (i, word) in state.words.iter_mut().enumerate() {
+        *word = get(REGISTERS + i * 8)?;
     }
+    // Only the flags that a program can change.
+    state.words[17] = state.words[17] & 0xcd5 | 0x202;
+    let vectors = get(VECTORS)?;
+    if vectors != 0 {
+        let size = memory.number(vectors + 464)? >> 32;
+        if size > MOST_VECTORS {
+            return Err(Errno::FAULT);
+        }
+        state.vectors = memory.read(vectors, size)?.to_vec();
+    }
+    mask.blocked = get(BLOCKED)? & !ALWAYS;
+    Ok((state, get(MARK)? == AGAIN))
 }
 
 #[cfg(test)]
@@ -319,16 +454,26 @@ mod tests {
 
     #[test]
     fn blocked_signals_wait() {
-        let mut signals = Signals {
+        let mut signals = Signals::default();
+        let mut mask = Mask {
             blocked: bit(15),
-            ..Signals::default()
+            ..Mask::default()
         };
-        signals.raise(15);
-        signals.raise(CHILD);
-        assert!(!signals.any());
-        assert_eq!(signals.next(), Next::Nothing);
-        signals.blocked = 0;
-        assert_eq!(signals.next(), Next::End(15));
-        assert_eq!(signals.next(), Next::Nothing);
+        signals.raise(None, 15);
+        signals.raise(Some(&mut mask), CHILD);
+        assert!(!signals.any(&mask));
+        assert_eq!(signals.next(&mut mask), Next::Nothing);
+        mask.blocked = 0;
+        assert_eq!(signals.next(&mut mask), Next::End(15));
+        assert_eq!(signals.next(&mut mask), Next::Nothing);
+    }
+
+    #[test]
+    fn a_signal_for_a_thread_is_not_for_the_others() {
+        let mut signals = Signals::default();
+        let (mut one, mut other) = (Mask::default(), Mask::default());
+        signals.raise(Some(&mut one), 15);
+        assert_eq!(signals.next(&mut other), Next::Nothing);
+        assert_eq!(signals.next(&mut one), Next::End(15));
     }
 }
