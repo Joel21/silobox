@@ -136,7 +136,7 @@ pub fn checks(host: &Host) -> Vec<Check> {
         Feature::Disabled => add(
             "containers feature",
             Verdict::Fail,
-            "disabled; as administrator: Enable-WindowsOptionalFeature -Online -FeatureName Containers (restarts Windows)".into(),
+            "disabled; as administrator: dism.exe /Online /Enable-Feature /FeatureName:Containers /All, then restart Windows".into(),
         ),
         Feature::Unknown => add(
             "containers feature",
