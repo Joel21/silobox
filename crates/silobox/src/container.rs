@@ -4,8 +4,9 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Write};
 use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -14,7 +15,7 @@ use flate2::read::GzDecoder;
 use silobox_engine_windows::{
     Connection, Exit, Port, Process, ProcessSpec, Scratch, System, catch_interrupts,
     create_private_dir, destroy_layer, discard_abandoned, discard_connection,
-    enable_layer_privileges, import, interrupted,
+    enable_layer_privileges, import, interrupted, keep_console_private, mark,
 };
 use silobox_host::Host;
 use silobox_oci::{Digest, Image, Platform, Reference, Registry, RunConfig, Store};
@@ -126,6 +127,27 @@ impl Home {
         Ok(nearest_first)
     }
 
+    /// Deletes a container once its silobox lets go of it.
+    pub fn discard(&self, id: &str) -> Result<(), Failure> {
+        if id.len() != 32 {
+            return Err("not a container".into());
+        }
+        number(id)?;
+        let path = self.0.join("containers").join(id);
+        let limit = Instant::now() + Duration::from_secs(10);
+        let _lock = loop {
+            match lock_container(&path) {
+                Err(_) if Instant::now() < limit => thread::sleep(Duration::from_millis(10)),
+                lock => break lock?,
+            }
+        };
+        // Another silobox may have been faster.
+        if path.is_dir() {
+            discard(&path)?;
+        }
+        Ok(())
+    }
+
     /// Deletes the containers whose silobox was killed. A living one keeps its lock open.
     fn sweep(&self) -> Result<(), Failure> {
         let _lock = self.lock()?;
@@ -152,9 +174,16 @@ impl Home {
         arguments: &[String],
         options: &RunOptions,
     ) -> Result<ExitCode, Failure> {
-        let image = self.pull(reference)?;
+        mark("setup");
+        let image = match Store::open(&self.0)?.image(reference)? {
+            Some(image) => image,
+            None => self.pull(reference)?,
+        };
+        mark("image");
         let parents = self.layers(&image)?;
+        mark("layers");
         self.sweep()?;
+        mark("sweep");
         let id = new_id();
         let spec = process_spec(&image.config.config, arguments, options.interactive)?;
         let path = self.0.join("containers").join(&id);
@@ -170,7 +199,17 @@ impl Home {
         } else {
             None
         };
-        let system = System::start(&id, &id[..12], &scratch, connection.as_ref())?;
+        let system = System::create(&id, &id[..12], &scratch, connection.as_ref())?;
+        thread::scope(|scope| {
+            let attached = connection.as_ref().map(|c| scope.spawn(|| c.attach()));
+            system.start()?;
+            match attached.map(|thread| thread.join()) {
+                Some(Ok(result)) => result,
+                Some(Err(panic)) => std::panic::resume_unwind(panic),
+                None => Ok(()),
+            }
+        })?;
+        mark("attached");
         let mut process = system.spawn(&spec)?;
 
         if let Some(mut stdin) = process.console.stdin.take() {
@@ -186,6 +225,7 @@ impl Home {
                 stderr.map(|mut p| scope.spawn(move || forward(&mut p, &mut io::stderr(), err))),
             ];
             let exit = wait(&process);
+            mark("process");
             // The rest of the output is still on its way. If nothing comes for a while, it is
             // a process left behind that keeps the pipes open.
             let mut seen = [0, 0];
@@ -202,14 +242,27 @@ impl Home {
                 }
                 thread::sleep(Duration::from_millis(1));
             }
-            // This closes the pipes, and with them the readers.
-            system.terminate();
+            mark("output");
+            if !matches!(exit, Ok(Some(_))) || readers.iter().flatten().any(|r| !r.is_finished()) {
+                // This closes the pipes, and with them the readers.
+                system.terminate();
+            }
             exit
         })?;
         let Some(exit) = exit else {
             // What a shell reports for Ctrl+C.
             return Ok(ExitCode::from(130));
         };
+        // Windows takes over a second to take a network adapter away. Nobody needs to wait for
+        // that, except for a published port to be free again.
+        if options.ports.is_empty() && discard_later(&id).is_ok() {
+            system.leave();
+            if let Some(connection) = connection {
+                connection.leave();
+            }
+            scratch.leave();
+            mark("leave");
+        }
         // A Windows exit code has 32 bits; what does not fit in 8 is still a failure.
         Ok(match u8::try_from(exit.code) {
             Ok(code) => code.into(),
@@ -221,12 +274,36 @@ impl Home {
     }
 }
 
-/// Deletes an abandoned container.
+/// Starts a silobox that deletes the container `id` as soon as this one ends. If something
+/// stops it, the next `run` deletes what is left.
+fn discard_later(id: &str) -> io::Result<()> {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    keep_console_private();
+    Command::new(std::env::current_exe()?)
+        .args(["discard", id])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()?;
+    Ok(())
+}
+
+/// Deletes an abandoned container. It may still be stopping, and then it cannot be deleted yet.
 fn discard(path: &Path) -> Result<(), Failure> {
-    if let Some(Ok(id)) = path.file_name().and_then(|n| n.to_str()).map(number) {
-        discard_connection(id)?;
+    let id = path.file_name().and_then(|n| n.to_str()).map(number);
+    let limit = Instant::now() + Duration::from_secs(10);
+    loop {
+        let result = match id {
+            Some(Ok(id)) => discard_connection(id),
+            _ => Ok(()),
+        }
+        .and_then(|()| discard_abandoned(path));
+        match result {
+            Err(_) if Instant::now() < limit => thread::sleep(Duration::from_millis(50)),
+            result => return Ok(result?),
+        }
     }
-    Ok(discard_abandoned(path)?)
 }
 
 /// The number that the identifier of a container is.

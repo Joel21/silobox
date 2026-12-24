@@ -48,8 +48,10 @@ Containers reach the network through the computer's own connection, on a NAT net
 `silobox` that lasts until Windows restarts. `--network none` leaves a container without network, and
 `-p 8080:80` publishes its port 80 as 8080 on **every** address of the computer.
 
-The first run downloads the image (194 MB). The container is deleted when its command ends, and
-`run` returns the command's exit code. Everything is kept in `%ProgramData%\silobox`.
+The first run downloads the image (194 MB). The container is deleted when its command ends, in the
+background unless it publishes ports, and `run` returns the command's exit code. An image that is
+already here is used as it is; `pull` looks for a newer one. With `SILOBOX_TIMINGS` set, `run` prints
+how many milliseconds each step takes. Everything is kept in `%ProgramData%\silobox`.
 
 ## Roadmap
 

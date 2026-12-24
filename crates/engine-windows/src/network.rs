@@ -15,11 +15,13 @@ use windows_sys::Win32::Networking::WinSock::AF_INET;
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::HostComputeNetwork::{
     HcnCloseEndpoint, HcnCloseNamespace, HcnCloseNetwork, HcnCreateEndpoint, HcnCreateNamespace,
-    HcnCreateNetwork, HcnDeleteEndpoint, HcnDeleteNamespace, HcnModifyNamespace, HcnOpenNetwork,
+    HcnCreateNetwork, HcnDeleteEndpoint, HcnDeleteNamespace, HcnModifyNamespace, HcnOpenNamespace,
+    HcnOpenNetwork,
 };
 use windows_sys::core::{GUID, PWSTR};
 
 use crate::storage::format_guid;
+use crate::timing::mark;
 use crate::win::{Error, wide};
 
 /// Identifier of silobox's network, always the same.
@@ -197,10 +199,11 @@ pub struct Connection {
 }
 
 impl Connection {
-    /// Connects a new container to the network, with `ports` published. `id` is the
+    /// Prepares the connection of a new container to the network, with `ports` published. `id` is the
     /// container's number. Not for two callers at once.
     pub fn new(id: u128, ports: &[Port]) -> Result<Self, Error> {
         let network = network()?;
+        mark("open network");
         let id = GUID::from_u128(id);
         // Made first, so that dropping it cleans up whatever is created below.
         let connection = Self { id };
@@ -217,7 +220,8 @@ impl Connection {
             )
         })
         .map_err(|(_, e)| e)?;
-        let namespace = Namespace(handle);
+        drop(Namespace(handle));
+        mark("HcnCreateNamespace");
 
         let endpoint = endpoint(&connection.namespace(), ports);
         let mut handle = null_mut();
@@ -228,18 +232,36 @@ impl Connection {
         .map_err(|(_, e)| e)?;
         // SAFETY: just created, closed once. The endpoint itself stays.
         unsafe { HcnCloseEndpoint(handle) };
+        mark("HcnCreateEndpoint");
+        Ok(connection)
+    }
 
+    /// Plugs it into its namespace. Windows takes much longer to do this while it creates the
+    /// container than on one that already exists.
+    pub fn attach(&self) -> Result<(), Error> {
+        let mut handle = null_mut();
+        // SAFETY: the identifier and the two pointers are valid.
+        call("HcnOpenNamespace", |record| unsafe {
+            HcnOpenNamespace(&self.id, &mut handle, record)
+        })
+        .map_err(|(_, e)| e)?;
+        let namespace = Namespace(handle);
         let request = json!({
             "ResourceType": "Endpoint",
             "RequestType": "Add",
-            "Settings": {"EndpointId": format_guid(&id)},
+            "Settings": {"EndpointId": format_guid(&self.id)},
         });
         // SAFETY: the namespace is open, the text NUL-terminated and `record` valid.
         call("HcnModifyNamespace", |record| unsafe {
             HcnModifyNamespace(namespace.0, wide(request.to_string()).as_ptr(), record)
         })
         .map_err(|(_, e)| e)?;
-        Ok(connection)
+        Ok(())
+    }
+
+    /// Leaves it for [`discard_connection`] to delete.
+    pub fn leave(self) {
+        std::mem::forget(self);
     }
 
     /// Identifier of the network namespace the container is to run in.
@@ -275,10 +297,12 @@ fn disconnect(id: &GUID) -> Result<(), Error> {
     let endpoint = call("HcnDeleteEndpoint", |record| unsafe {
         HcnDeleteEndpoint(id, record)
     });
+    mark("HcnDeleteEndpoint");
     // SAFETY: as above.
     let namespace = call("HcnDeleteNamespace", |record| unsafe {
         HcnDeleteNamespace(id, record)
     });
+    mark("HcnDeleteNamespace");
     for result in [endpoint, namespace] {
         match result {
             Ok(()) | Err((HCN_E_ENDPOINT_NOT_FOUND | NOT_FOUND, _)) => {}

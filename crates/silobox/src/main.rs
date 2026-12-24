@@ -36,6 +36,8 @@ fn main() -> ExitCode {
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["doctor"] => doctor(),
         ["pull", image] => report(pull(image)),
+        // Not for people: `run` leaves the cleaning to it.
+        ["discard", id] => report(discard(id)),
         ["run", ..] => match parse_run(&args[1..]) {
             Ok((options, image, arguments)) => report(run(image, arguments, &options)),
             Err(error) => {
@@ -70,6 +72,11 @@ fn pull(image: &str) -> Result<ExitCode, Failure> {
     let reference: Reference = image.parse()?;
     Home::open()?.pull(&reference)?;
     println!("{reference}");
+    Ok(ExitCode::SUCCESS)
+}
+
+fn discard(id: &str) -> Result<ExitCode, Failure> {
+    Home::open()?.discard(id)?;
     Ok(ExitCode::SUCCESS)
 }
 

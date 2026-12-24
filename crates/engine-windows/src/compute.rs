@@ -15,6 +15,7 @@ use windows_sys::core::PWSTR;
 
 use crate::network::Connection;
 use crate::storage::Scratch;
+use crate::timing::mark;
 use crate::win::{Error, take_local_string, wide};
 
 type Handle = *mut c_void;
@@ -98,9 +99,9 @@ fn result(call: &'static str, code: i32, details: &str) -> Result<(), Error> {
 pub struct System(Handle);
 
 impl System {
-    /// Creates and starts the container `id` on `scratch`, with no network unless there is a
+    /// Creates the container `id` on `scratch`, with no network unless there is a
     /// `connection`.
-    pub fn start(
+    pub fn create(
         id: &str,
         host_name: &str,
         scratch: &Scratch,
@@ -134,11 +135,18 @@ impl System {
         // From here on, dropping it closes the handle.
         let system = Self(handle);
         created?;
+        mark("HcsCreateComputeSystem");
+        Ok(system)
+    }
+
+    /// Starts it.
+    pub fn start(&self) -> Result<(), Error> {
         let operation = Operation::new()?;
         // SAFETY: both handles are live.
-        let code = unsafe { HcsStartComputeSystem(system.0, operation.0, null_mut()) };
+        let code = unsafe { HcsStartComputeSystem(self.0, operation.0, null_mut()) };
         operation.finish("HcsStartComputeSystem", code)?;
-        Ok(system)
+        mark("HcsStartComputeSystem");
+        Ok(())
     }
 
     /// Starts a process in the container.
@@ -173,6 +181,7 @@ impl System {
         // SAFETY: the service hands over a string from LocalAlloc, or null.
         let text = unsafe { take_local_string(text) };
         result("HcsCreateProcess", code, &text)?;
+        mark("HcsCreateProcess");
         let pipe = |handle: HANDLE| {
             // SAFETY: the service hands over ownership of each pipe that was asked for.
             (!handle.is_null()).then(|| unsafe { File::from_raw_handle(handle) })
@@ -199,7 +208,17 @@ impl System {
             // SAFETY: both handles are live.
             let code = unsafe { HcsTerminateComputeSystem(self.0, operation.0, null_mut()) };
             let _ = operation.finish("HcsTerminateComputeSystem", code);
+            mark("HcsTerminateComputeSystem");
         }
+    }
+}
+
+impl System {
+    /// Lets go of the container, which makes Windows stop it, without waiting until it has.
+    pub fn leave(self) {
+        // SAFETY: closed once, because the destructor will not run.
+        unsafe { HcsCloseComputeSystem(self.0) };
+        std::mem::forget(self);
     }
 }
 
@@ -208,6 +227,7 @@ impl Drop for System {
         self.terminate();
         // SAFETY: closed once.
         unsafe { HcsCloseComputeSystem(self.0) };
+        mark("HcsCloseComputeSystem");
     }
 }
 

@@ -7,7 +7,7 @@ use std::str::FromStr;
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 
-use crate::Error;
+use crate::{Error, Image, Manifest, Reference};
 
 /// A sha256 digest.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize)]
@@ -79,14 +79,17 @@ impl fmt::Display for Digest {
 #[derive(Debug, Clone)]
 pub struct Store {
     blobs: PathBuf,
+    images: PathBuf,
 }
 
 impl Store {
     /// Opens the store under `root`, creating it if needed.
     pub fn open(root: &Path) -> Result<Self, Error> {
         let blobs = root.join("blobs");
+        let images = root.join("images");
         fs::create_dir_all(&blobs)?;
-        Ok(Self { blobs })
+        fs::create_dir_all(&images)?;
+        Ok(Self { blobs, images })
     }
 
     /// Where a blob is, or would be.
@@ -97,6 +100,35 @@ impl Store {
     /// Whether the blob is here. Only whole, checked blobs ever get their final name.
     pub fn contains(&self, digest: &Digest) -> bool {
         self.path(digest).is_file()
+    }
+
+    /// The image that `reference` meant when it was last pulled, if all of it is still here.
+    pub fn image(&self, reference: &Reference) -> Result<Option<Image>, Error> {
+        let manifest = match fs::read(self.image_path(reference)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            other => other?,
+        };
+        let manifest: Manifest = serde_json::from_slice(&manifest)?;
+        let mut blobs = std::iter::once(&manifest.config).chain(&manifest.layers);
+        if !blobs.all(|b| self.contains(&b.digest)) {
+            return Ok(None);
+        }
+        let config = serde_json::from_slice(&fs::read(self.path(&manifest.config.digest))?)?;
+        Ok(Some(Image { manifest, config }))
+    }
+
+    /// Records that `reference` means the image with this `manifest`.
+    pub(crate) fn remember(&self, reference: &Reference, manifest: &[u8]) -> Result<(), Error> {
+        let path = self.image_path(reference);
+        let partial = path.with_extension(format!("{}.partial", std::process::id()));
+        fs::write(&partial, manifest)?;
+        fs::rename(&partial, &path)?;
+        Ok(())
+    }
+
+    fn image_path(&self, reference: &Reference) -> PathBuf {
+        let name = Digest::of(reference.to_string().as_bytes());
+        self.images.join(name.hex())
     }
 
     /// Stores what `source` yields, if it is `expected`.
@@ -157,6 +189,32 @@ mod tests {
 
         store.add(&digest, &b"hello"[..]).unwrap();
         assert_eq!(fs::read(store.path(&digest)).unwrap(), b"hello");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn an_image_is_found_only_while_it_is_whole() {
+        let root = std::env::temp_dir().join(format!("silobox-images-{}", std::process::id()));
+        let store = Store::open(&root).unwrap();
+        let reference: Reference = "nanoserver:x".parse().unwrap();
+        assert!(store.image(&reference).unwrap().is_none());
+
+        let config = br#"{"os":"windows"}"#;
+        let digest = Digest::of(config);
+        let manifest = format!(
+            r#"{{"config":{{"mediaType":"c","digest":"{digest}","size":16}},"layers":[]}}"#
+        );
+        store.remember(&reference, manifest.as_bytes()).unwrap();
+        assert!(store.image(&reference).unwrap().is_none());
+        store.add(&digest, &config[..]).unwrap();
+        let image = store.image(&reference).unwrap().unwrap();
+        assert_eq!(image.config.os, "windows");
+        assert!(
+            store
+                .image(&"nanoserver:y".parse().unwrap())
+                .unwrap()
+                .is_none()
+        );
         fs::remove_dir_all(&root).unwrap();
     }
 

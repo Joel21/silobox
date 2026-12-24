@@ -118,6 +118,7 @@ impl Registry {
         if config.os != platform.os {
             return Err(Error::Platform(platform.os.clone()));
         }
+        store.remember(image, &body)?;
         Ok(Image { manifest, config })
     }
 

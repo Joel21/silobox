@@ -1,10 +1,10 @@
 //! The writable layer of a container, and the view that joins it with the image.
 
 use std::path::{Path, PathBuf};
-use std::ptr::null_mut;
 
 use windows_sys::core::GUID;
 
+use crate::timing::mark;
 use crate::win::{Error, check, wide};
 
 #[repr(C)]
@@ -138,6 +138,7 @@ impl Scratch {
                 CreateSandboxLayer(d, id.as_ptr(), 0, layers.layers.as_ptr(), layers.count())
             })
         })?;
+        mark("CreateSandboxLayer");
         let mut scratch = Self {
             path: id,
             stage: Stage::Created,
@@ -155,23 +156,23 @@ impl Scratch {
             with_driver(|d| ActivateLayer(d, id))
         })?;
         scratch.stage = Stage::Active;
+        mark("ActivateLayer");
         // SAFETY: as above.
         check("PrepareLayer", unsafe {
             with_driver(|d| PrepareLayer(d, id, layers.layers.as_ptr(), layers.count()))
         })?;
         scratch.stage = Stage::Prepared;
+        mark("PrepareLayer");
         scratch.volume = scratch.mount_path()?;
+        mark("GetLayerMountPath");
         Ok(scratch)
     }
 
     fn mount_path(&self) -> Result<String, Error> {
-        let mut length = 0;
-        // SAFETY: a null buffer asks for the length only.
-        check("GetLayerMountPath", unsafe {
-            with_driver(|d| GetLayerMountPath(d, self.path.as_ptr(), &mut length, null_mut()))
-        })?;
-        let mut buffer = vec![0u16; length];
-        // SAFETY: the buffer has the length just asked for.
+        // It is always `\\?\Volume{…}`. Asking for the length first takes as long as the answer.
+        let mut buffer = [0u16; 260];
+        let mut length = buffer.len();
+        // SAFETY: the buffer has the length given.
         check("GetLayerMountPath", unsafe {
             with_driver(|d| {
                 GetLayerMountPath(d, self.path.as_ptr(), &mut length, buffer.as_mut_ptr())
@@ -179,6 +180,11 @@ impl Scratch {
         })?;
         let end = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
         Ok(String::from_utf16_lossy(&buffer[..end]))
+    }
+
+    /// Leaves it mounted, for [`discard_abandoned`] to delete.
+    pub fn leave(self) {
+        std::mem::forget(self);
     }
 
     /// Volume with the container's file system.
@@ -201,6 +207,7 @@ impl Drop for Scratch {
             if let Err(e) = check(call, code) {
                 eprintln!("silobox: cleaning up: {e}");
             }
+            mark(call);
         };
         if self.stage >= Stage::Prepared {
             // SAFETY: the path is NUL-terminated and the layer is prepared.
