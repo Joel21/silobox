@@ -24,6 +24,8 @@ Commands:
              -i                     Pass input on
              -p HOST:CONTAINER      Publish a TCP port on every address of this
                                     computer; add /udp for UDP
+             -u USER                Run as this user of the image, such as
+                                    ContainerAdministrator
              -v FOLDER:PATH         Share a folder with the container, which sees
                                     it at PATH; add :ro to make it read-only
              --network nat|none     Connect it through this computer (default),
@@ -104,6 +106,7 @@ fn parse_run(args: &[String]) -> Result<(RunOptions, &str, &[String]), String> {
                 rest = tail;
             }
             "-p" => options.ports.push(parse_port(value()?)?),
+            "-u" => options.user = Some(value()?.into()),
             "-v" => options.folders.push(parse_folder(value()?)?),
             "--network" => {
                 options.network = match value()? {
@@ -200,12 +203,13 @@ mod tests {
 
     #[test]
     fn options_end_at_the_image() {
-        let line = args("-i -p 8080:80 -p 53:53/udp image cmd -p x");
+        let line = args("-i -p 8080:80 -p 53:53/udp -u me image cmd -p x");
         let (options, image, arguments) = parse_run(&line).unwrap();
         assert!(options.interactive && options.network);
         assert_eq!(options.ports.len(), 2);
+        assert_eq!(options.user.as_deref(), Some("me"));
         assert_eq!(options.ports[1].protocol, Protocol::Udp);
-        assert_eq!((image, arguments), ("image", &line[6..]));
+        assert_eq!((image, arguments), ("image", &line[8..]));
     }
 
     #[test]

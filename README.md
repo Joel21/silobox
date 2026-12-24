@@ -48,6 +48,10 @@ Containers reach the network through the computer's own connection, on a NAT net
 `silobox` that lasts until Windows restarts. `--network none` leaves a container without network, and
 `-p 8080:80` publishes its port 80 as 8080 on **every** address of the computer.
 
+`-v C:\code:C:\src` shares a folder, and `:ro` at the end makes it read-only. Images such as Nano
+Server run as `ContainerUser`, who cannot open folders that belong only to you: choose another user
+with `-u ContainerAdministrator`, or allow it on the folder.
+
 The first run downloads the image (194 MB). The container is deleted when its command ends, in the
 background unless it publishes ports, and `run` returns the command's exit code. An image that is
 already here is used as it is; `pull` looks for a newer one. With `SILOBOX_TIMINGS` set, `run` prints
@@ -60,6 +64,7 @@ how many milliseconds each step takes. Everything is kept in `%ProgramData%\silo
 - [ ] The same on a Windows without Hyper-V
 - [x] Images with several layers
 - [x] NAT network and published ports
+- [x] Shared folders
 - [ ] `ps`, `exec`, `logs`, `rm`
 - [ ] Volumes, published ports, CPU and memory limits
 - [ ] GPU and network interface access

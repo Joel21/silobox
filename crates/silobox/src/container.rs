@@ -33,6 +33,8 @@ pub struct RunOptions {
     pub ports: Vec<Port>,
     /// Folders of the host to share with it.
     pub folders: Vec<Folder>,
+    /// User to run as, instead of the image's.
+    pub user: Option<String>,
 }
 
 impl Default for RunOptions {
@@ -42,6 +44,7 @@ impl Default for RunOptions {
             network: true,
             ports: Vec::new(),
             folders: Vec::new(),
+            user: None,
         }
     }
 }
@@ -188,7 +191,10 @@ impl Home {
         self.sweep()?;
         mark("sweep");
         let id = new_id();
-        let spec = process_spec(&image.config.config, arguments, options.interactive)?;
+        let mut spec = process_spec(&image.config.config, arguments, options.interactive)?;
+        if let Some(user) = &options.user {
+            spec.user.clone_from(user);
+        }
         let path = self.0.join("containers").join(&id);
         catch_interrupts()?;
 
