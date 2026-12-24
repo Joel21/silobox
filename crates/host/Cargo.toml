@@ -1,0 +1,16 @@
+[package]
+name = "silobox-host"
+description = "What the Windows host offers to silobox: build, features, services, HCS"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_System_Services", "Win32_UI_Shell"] }
+
+[lints]
+workspace = true
