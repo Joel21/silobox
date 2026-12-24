@@ -12,13 +12,35 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use flate2::read::GzDecoder;
 use silobox_engine_windows::{
-    Exit, Process, ProcessSpec, Scratch, System, catch_interrupts, create_private_dir,
-    destroy_layer, discard_abandoned, enable_layer_privileges, import, interrupted,
+    Connection, Exit, Port, Process, ProcessSpec, Scratch, System, catch_interrupts,
+    create_private_dir, destroy_layer, discard_abandoned, discard_connection,
+    enable_layer_privileges, import, interrupted,
 };
 use silobox_host::Host;
 use silobox_oci::{Digest, Image, Platform, Reference, Registry, RunConfig, Store};
 
 use crate::Failure;
+
+/// How to run a container.
+#[derive(Debug, PartialEq)]
+pub struct RunOptions {
+    /// Pass input on.
+    pub interactive: bool,
+    /// Connect it to the network.
+    pub network: bool,
+    /// Ports to publish.
+    pub ports: Vec<Port>,
+}
+
+impl Default for RunOptions {
+    fn default() -> Self {
+        Self {
+            interactive: false,
+            network: true,
+            ports: Vec::new(),
+        }
+    }
+}
 
 /// Where silobox keeps everything.
 pub struct Home(PathBuf);
@@ -115,7 +137,7 @@ impl Home {
                 continue;
             }
             if let Ok(_lock) = lock_container(&path)
-                && let Err(e) = discard_abandoned(&path)
+                && let Err(e) = discard(&path)
             {
                 eprintln!("silobox: deleting an abandoned container: {e}");
             }
@@ -128,20 +150,27 @@ impl Home {
         &self,
         reference: &Reference,
         arguments: &[String],
-        interactive: bool,
+        options: &RunOptions,
     ) -> Result<ExitCode, Failure> {
         let image = self.pull(reference)?;
         let parents = self.layers(&image)?;
         self.sweep()?;
         let id = new_id();
-        let spec = process_spec(&image.config.config, arguments, interactive)?;
+        let spec = process_spec(&image.config.config, arguments, options.interactive)?;
         let path = self.0.join("containers").join(&id);
         catch_interrupts()?;
 
         // Declared in this order so that they are dropped in the opposite one.
         let _lock = lock_container(&path)?;
         let scratch = Scratch::create(&path, &parents)?;
-        let system = System::start(&id, &id[..12], &scratch)?;
+        let connection = if options.network {
+            // The network is shared, and created by the first that needs it.
+            let _lock = self.lock()?;
+            Some(Connection::new(number(&id)?, &options.ports)?)
+        } else {
+            None
+        };
+        let system = System::start(&id, &id[..12], &scratch, connection.as_ref())?;
         let mut process = system.spawn(&spec)?;
 
         if let Some(mut stdin) = process.console.stdin.take() {
@@ -190,6 +219,19 @@ impl Home {
             }
         })
     }
+}
+
+/// Deletes an abandoned container.
+fn discard(path: &Path) -> Result<(), Failure> {
+    if let Some(Ok(id)) = path.file_name().and_then(|n| n.to_str()).map(number) {
+        discard_connection(id)?;
+    }
+    Ok(discard_abandoned(path)?)
+}
+
+/// The number that the identifier of a container is.
+fn number(id: &str) -> Result<u128, Failure> {
+    Ok(u128::from_str_radix(id, 16)?)
 }
 
 /// Waits for the end of a process, or `None` if the user interrupts first.

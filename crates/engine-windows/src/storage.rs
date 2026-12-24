@@ -100,7 +100,7 @@ pub(crate) fn import_layer(target: &Path, staging: &Path, parents: &Parents) -> 
     })
 }
 
-fn format_guid(id: &GUID) -> String {
+pub(crate) fn format_guid(id: &GUID) -> String {
     let d = id.data4;
     format!(
         "{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",

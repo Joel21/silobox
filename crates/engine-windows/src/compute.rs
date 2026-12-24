@@ -13,6 +13,7 @@ use serde_json::json;
 use windows_sys::Win32::Foundation::{HANDLE, HCS_E_CONNECTION_TIMEOUT, HCS_E_OPERATION_TIMEOUT};
 use windows_sys::core::PWSTR;
 
+use crate::network::Connection;
 use crate::storage::Scratch;
 use crate::win::{Error, take_local_string, wide};
 
@@ -97,14 +98,21 @@ fn result(call: &'static str, code: i32, details: &str) -> Result<(), Error> {
 pub struct System(Handle);
 
 impl System {
-    /// Creates and starts the container `id` on `scratch`.
-    pub fn start(id: &str, host_name: &str, scratch: &Scratch) -> Result<Self, Error> {
+    /// Creates and starts the container `id` on `scratch`, with no network unless there is a
+    /// `connection`.
+    pub fn start(
+        id: &str,
+        host_name: &str,
+        scratch: &Scratch,
+        connection: Option<&Connection>,
+    ) -> Result<Self, Error> {
         let configuration = configuration(
             host_name,
             scratch.volume(),
             scratch
                 .parents()
                 .map(|(id, path)| json!({"Id": id, "Path": path})),
+            connection.map(Connection::namespace),
         );
         let mut handle: Handle = null_mut();
         let operation = Operation::new()?;
@@ -207,8 +215,9 @@ fn configuration(
     host_name: &str,
     volume: &str,
     layers: impl Iterator<Item = serde_json::Value>,
+    namespace: Option<String>,
 ) -> String {
-    json!({
+    let mut document = json!({
         "SchemaVersion": {"Major": 2, "Minor": 1},
         "Owner": "silobox",
         "ShouldTerminateOnLastHandleClosed": true,
@@ -220,8 +229,14 @@ fn configuration(
                 "Path": format!(r"{}\", volume.trim_end_matches('\\')),
             },
         },
-    })
-    .to_string()
+    });
+    if let Some(namespace) = namespace {
+        document["Container"]["Networking"] = json!({
+            "Namespace": namespace,
+            "AllowUnqualifiedDnsQuery": true,
+        });
+    }
+    document.to_string()
 }
 
 /// What to run in a container.
@@ -318,7 +333,7 @@ mod tests {
     #[test]
     fn the_volume_always_ends_in_one_backslash() {
         for volume in [r"\\?\Volume{x}", r"\\?\Volume{x}\"] {
-            let text = configuration("h", volume, std::iter::empty());
+            let text = configuration("h", volume, std::iter::empty(), None);
             let json: serde_json::Value = serde_json::from_str(&text).unwrap();
             assert_eq!(json["Container"]["Storage"]["Path"], r"\\?\Volume{x}\");
         }

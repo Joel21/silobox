@@ -1,0 +1,371 @@
+//! The network of containers: one NAT network shared by all of them, managed by the Host
+//! Compute Network service. It disappears when Windows restarts and is created when needed.
+
+use std::ffi::c_void;
+use std::io;
+use std::net::Ipv4Addr;
+use std::ptr::null_mut;
+
+use serde_json::json;
+use windows_sys::Win32::Foundation::{HCN_E_ENDPOINT_NOT_FOUND, HCN_E_NETWORK_NOT_FOUND};
+use windows_sys::Win32::NetworkManagement::IpHelper::{
+    FreeMibTable, GetIpForwardTable2, MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2,
+};
+use windows_sys::Win32::Networking::WinSock::AF_INET;
+use windows_sys::Win32::System::Com::CoTaskMemFree;
+use windows_sys::Win32::System::HostComputeNetwork::{
+    HcnCloseEndpoint, HcnCloseNamespace, HcnCloseNetwork, HcnCreateEndpoint, HcnCreateNamespace,
+    HcnCreateNetwork, HcnDeleteEndpoint, HcnDeleteNamespace, HcnModifyNamespace, HcnOpenNetwork,
+};
+use windows_sys::core::{GUID, PWSTR};
+
+use crate::storage::format_guid;
+use crate::win::{Error, wide};
+
+/// Identifier of silobox's network, always the same.
+const NETWORK: GUID = GUID::from_u128(0x51_10_b0_c5_7d_2e_4f_0a_9c_61_3b_8a_d4_e7_92_16);
+
+/// What the service answers for a namespace that is not there: `ERROR_NOT_FOUND`.
+const NOT_FOUND: i32 = 0x8007_0490_u32 as i32;
+
+/// Protocol of a published port.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Protocol {
+    /// TCP.
+    Tcp,
+    /// UDP.
+    Udp,
+}
+
+/// A port of the host that leads to one of the container.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Port {
+    /// Port of the host.
+    pub host: u16,
+    /// Port of the container.
+    pub container: u16,
+    /// Its protocol.
+    pub protocol: Protocol,
+}
+
+/// Calls `f` with room for the error record of the network service, and reads it.
+fn call(name: &'static str, f: impl FnOnce(*mut PWSTR) -> i32) -> Result<(), (i32, Error)> {
+    let mut record: PWSTR = null_mut();
+    let code = f(&mut record);
+    let mut details = String::new();
+    if !record.is_null() {
+        // SAFETY: the service returns a NUL-terminated string from the COM allocator, which is
+        // read before it is freed, once.
+        unsafe {
+            let length = (0..).take_while(|&i| *record.add(i) != 0).count();
+            details = String::from_utf16_lossy(std::slice::from_raw_parts(record, length));
+            CoTaskMemFree(record.cast::<c_void>());
+        }
+    }
+    if code < 0 {
+        let error = Error::Compute {
+            call: name,
+            source: io::Error::from_raw_os_error(code),
+            details,
+        };
+        return Err((code, error));
+    }
+    Ok(())
+}
+
+/// An open network.
+struct Network(*mut c_void);
+
+impl Drop for Network {
+    fn drop(&mut self) {
+        // SAFETY: opened by whoever made this value, closed once.
+        unsafe { HcnCloseNetwork(self.0) };
+    }
+}
+
+/// Opens silobox's network, creating it if it is not there. Not for two callers at once.
+fn network() -> Result<Network, Error> {
+    let mut handle = null_mut();
+    // SAFETY: the identifier is a constant and the two pointers are writable.
+    let opened = call("HcnOpenNetwork", |record| unsafe {
+        HcnOpenNetwork(&NETWORK, &mut handle, record)
+    });
+    match opened {
+        Ok(()) => return Ok(Network(handle)),
+        Err((HCN_E_NETWORK_NOT_FOUND, _)) => {}
+        Err((_, error)) => return Err(error),
+    }
+    let subnet = free_subnet(&routes()?)
+        .ok_or_else(|| Error::Answer("no free range of addresses for the network".into()))?;
+    let settings = json!({
+        "SchemaVersion": {"Major": 2, "Minor": 0},
+        "Name": "silobox",
+        "Type": "NAT",
+        // Not kept after a restart of Windows.
+        "Flags": 8,
+        "Ipams": [{
+            "Type": "Static",
+            "Subnets": [{
+                "IpAddressPrefix": format!("{}/{}", subnet.address, subnet.length),
+                "Routes": [{
+                    "NextHop": Ipv4Addr::from_bits(subnet.address.to_bits() + 1),
+                    "DestinationPrefix": "0.0.0.0/0",
+                }],
+            }],
+        }],
+    });
+    // SAFETY: the text is NUL-terminated and the two pointers are writable.
+    call("HcnCreateNetwork", |record| unsafe {
+        HcnCreateNetwork(
+            &NETWORK,
+            wide(settings.to_string()).as_ptr(),
+            &mut handle,
+            record,
+        )
+    })
+    .map_err(|(_, e)| e)?;
+    Ok(Network(handle))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Subnet {
+    address: Ipv4Addr,
+    length: u8,
+}
+
+impl Subnet {
+    fn overlaps(self, other: Self) -> bool {
+        let shift = 32 - u32::from(self.length.min(other.length));
+        let network = |s: Self| s.address.to_bits().checked_shr(shift).unwrap_or(0);
+        network(self) == network(other)
+    }
+}
+
+/// A private range that no route of the host leads to, so that neither the local network nor a
+/// VPN loses addresses to the containers.
+fn free_subnet(routes: &[Subnet]) -> Option<Subnet> {
+    let large = (17..32).rev().map(|n| Subnet {
+        address: Ipv4Addr::new(172, n, 240, 0),
+        length: 20,
+    });
+    let small = (200..255).rev().map(|n| Subnet {
+        address: Ipv4Addr::new(192, 168, n, 0),
+        length: 24,
+    });
+    large.chain(small).find(|candidate| {
+        // Wider routes stand for "everything else", such as those of a VPN for all traffic.
+        !routes
+            .iter()
+            .any(|r| r.length >= 8 && r.overlaps(*candidate))
+    })
+}
+
+fn routes() -> Result<Vec<Subnet>, Error> {
+    let mut table: *mut MIB_IPFORWARD_TABLE2 = null_mut();
+    // SAFETY: `table` is writable.
+    let code = unsafe { GetIpForwardTable2(AF_INET, &mut table) };
+    if code != 0 {
+        return Err(Error::Windows {
+            call: "GetIpForwardTable2".into(),
+            source: io::Error::from_raw_os_error(code as i32),
+        });
+    }
+    // SAFETY: on success the table holds `NumEntries` rows, all for IPv4 as asked, and it is
+    // freed once, after copying what is needed.
+    unsafe {
+        let rows = std::slice::from_raw_parts(
+            (&raw const (*table).Table).cast::<MIB_IPFORWARD_ROW2>(),
+            (*table).NumEntries as usize,
+        );
+        let out = rows
+            .iter()
+            .map(|row| Subnet {
+                address: Ipv4Addr::from_bits(u32::from_be(
+                    row.DestinationPrefix.Prefix.Ipv4.sin_addr.S_un.S_addr,
+                )),
+                length: row.DestinationPrefix.PrefixLength,
+            })
+            .collect();
+        FreeMibTable(table.cast());
+        Ok(out)
+    }
+}
+
+/// The connection of one container. Dropping it disconnects it and closes its ports.
+pub struct Connection {
+    id: GUID,
+}
+
+impl Connection {
+    /// Connects a new container to the network, with `ports` published. `id` is the
+    /// container's number. Not for two callers at once.
+    pub fn new(id: u128, ports: &[Port]) -> Result<Self, Error> {
+        let network = network()?;
+        let id = GUID::from_u128(id);
+        // Made first, so that dropping it cleans up whatever is created below.
+        let connection = Self { id };
+
+        let namespace = json!({"SchemaVersion": {"Major": 2, "Minor": 0}, "Type": "Host"});
+        let mut handle = null_mut();
+        // SAFETY: the text is NUL-terminated and the pointers are valid.
+        call("HcnCreateNamespace", |record| unsafe {
+            HcnCreateNamespace(
+                &id,
+                wide(namespace.to_string()).as_ptr(),
+                &mut handle,
+                record,
+            )
+        })
+        .map_err(|(_, e)| e)?;
+        let namespace = Namespace(handle);
+
+        let endpoint = endpoint(&connection.namespace(), ports);
+        let mut handle = null_mut();
+        // SAFETY: the network is open, the text NUL-terminated and the pointers valid.
+        call("HcnCreateEndpoint", |record| unsafe {
+            HcnCreateEndpoint(network.0, &id, wide(endpoint).as_ptr(), &mut handle, record)
+        })
+        .map_err(|(_, e)| e)?;
+        // SAFETY: just created, closed once. The endpoint itself stays.
+        unsafe { HcnCloseEndpoint(handle) };
+
+        let request = json!({
+            "ResourceType": "Endpoint",
+            "RequestType": "Add",
+            "Settings": {"EndpointId": format_guid(&id)},
+        });
+        // SAFETY: the namespace is open, the text NUL-terminated and `record` valid.
+        call("HcnModifyNamespace", |record| unsafe {
+            HcnModifyNamespace(namespace.0, wide(request.to_string()).as_ptr(), record)
+        })
+        .map_err(|(_, e)| e)?;
+        Ok(connection)
+    }
+
+    /// Identifier of the network namespace the container is to run in.
+    pub fn namespace(&self) -> String {
+        format_guid(&self.id)
+    }
+}
+
+struct Namespace(*mut c_void);
+
+impl Drop for Namespace {
+    fn drop(&mut self) {
+        // SAFETY: opened by whoever made this value, closed once.
+        unsafe { HcnCloseNamespace(self.0) };
+    }
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        if let Err(e) = disconnect(&self.id) {
+            eprintln!("silobox: cleaning up: {e}");
+        }
+    }
+}
+
+/// Deletes what is left of the connection of container `id`, if anything.
+pub fn discard_connection(id: u128) -> Result<(), Error> {
+    disconnect(&GUID::from_u128(id))
+}
+
+fn disconnect(id: &GUID) -> Result<(), Error> {
+    // SAFETY: the identifier and `record` are valid.
+    let endpoint = call("HcnDeleteEndpoint", |record| unsafe {
+        HcnDeleteEndpoint(id, record)
+    });
+    // SAFETY: as above.
+    let namespace = call("HcnDeleteNamespace", |record| unsafe {
+        HcnDeleteNamespace(id, record)
+    });
+    for result in [endpoint, namespace] {
+        match result {
+            Ok(()) | Err((HCN_E_ENDPOINT_NOT_FOUND | NOT_FOUND, _)) => {}
+            Err((_, error)) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+/// The service fills in the address and the name servers, which are those of the host.
+fn endpoint(name: &str, ports: &[Port]) -> String {
+    let policies: Vec<_> = ports
+        .iter()
+        .map(|port| {
+            json!({
+                "Type": "PortMapping",
+                "Settings": {
+                    "Protocol": match port.protocol {
+                        Protocol::Tcp => 6,
+                        Protocol::Udp => 17,
+                    },
+                    "InternalPort": port.container,
+                    "ExternalPort": port.host,
+                },
+            })
+        })
+        .collect();
+    json!({
+        "SchemaVersion": {"Major": 2, "Minor": 0},
+        "Name": name,
+        // Without it the service fails, although it is also given the network itself.
+        "HostComputeNetwork": format_guid(&NETWORK),
+        "Policies": policies,
+    })
+    .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn subnet(a: u8, b: u8, c: u8, length: u8) -> Subnet {
+        Subnet {
+            address: Ipv4Addr::new(a, b, c, 0),
+            length,
+        }
+    }
+
+    #[test]
+    fn the_subnet_avoids_every_route() {
+        assert_eq!(free_subnet(&[]), Some(subnet(172, 31, 240, 20)));
+        // A narrower route inside, one around, and the ones for everything.
+        let routes = [
+            subnet(172, 31, 250, 24),
+            subnet(172, 28, 0, 14),
+            subnet(0, 0, 0, 0),
+            subnet(128, 0, 0, 1),
+        ];
+        assert_eq!(free_subnet(&routes), Some(subnet(172, 27, 240, 20)));
+        assert_eq!(
+            free_subnet(&[subnet(172, 16, 0, 12)]),
+            Some(subnet(192, 168, 254, 24))
+        );
+        assert_eq!(
+            free_subnet(&[subnet(172, 16, 0, 12), subnet(192, 168, 0, 16)]),
+            None
+        );
+    }
+
+    #[test]
+    fn the_host_has_routes() {
+        let routes = routes().unwrap();
+        assert!(routes.contains(&subnet(127, 0, 0, 8)));
+    }
+
+    #[test]
+    fn ports_are_published() {
+        let port = Port {
+            host: 8080,
+            container: 80,
+            protocol: Protocol::Udp,
+        };
+        let text = endpoint("n", &[port]);
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let settings = &json["Policies"][0]["Settings"];
+        assert_eq!(settings["Protocol"], 17);
+        assert_eq!(settings["ExternalPort"], 8080);
+        assert_eq!(settings["InternalPort"], 80);
+    }
+}
