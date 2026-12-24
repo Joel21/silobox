@@ -119,6 +119,11 @@ impl Store {
         }
     }
 
+    /// The manifest of an image, exactly as it was published.
+    pub fn manifest(&self, reference: &Reference) -> Result<Option<String>, Error> {
+        Ok(read_record(&self.image_path(reference))?.map(|record| record.manifest))
+    }
+
     fn load(&self, manifest: &str) -> Result<Option<Image>, Error> {
         let manifest: Manifest = serde_json::from_str(manifest)?;
         let mut blobs = std::iter::once(&manifest.config).chain(&manifest.layers);

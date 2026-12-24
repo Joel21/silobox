@@ -12,7 +12,7 @@ use silobox_oci::Reference;
 use crate::Failure;
 use crate::attach::{Output, attend, raw};
 use crate::container::exit_code;
-use crate::home::{Home, is_attended, lock_container};
+use crate::home::{Home, is_attended, lock_container, registry};
 use crate::log;
 use crate::quote;
 use crate::record::{Record, Status, now};
@@ -273,6 +273,37 @@ impl Home {
         if !quiet {
             print!("{}", table(&rows));
         }
+        Ok(())
+    }
+
+    /// Gives an image one more name.
+    pub fn tag(&self, name: &str, new: &str) -> Result<(), Failure> {
+        let (reference, new): (Reference, Reference) = (name.parse()?, new.parse()?);
+        if new.version.contains(':') {
+            return Err("an image cannot be given a digest as its name".into());
+        }
+        let store = self.store()?;
+        let manifest = store
+            .manifest(&reference)?
+            .ok_or_else(|| format!("no such image: {reference}"))?;
+        Ok(store.remember(&new, &manifest)?)
+    }
+
+    /// Sends an image to the registry in its name.
+    pub fn push(&self, name: &str) -> Result<(), Failure> {
+        let _using = self.using()?;
+        let reference: Reference = name.parse()?;
+        let store = self.store()?;
+        let missing = || format!("no such image: {reference}");
+        store.image(&reference)?.ok_or_else(missing)?;
+        let manifest = store.manifest(&reference)?.ok_or_else(missing)?;
+        registry().push(&reference, &manifest, &store, |blob| {
+            eprintln!(
+                "silobox: sending {} ({})",
+                &blob.digest.hex()[..12],
+                size(blob.size)
+            );
+        })?;
         Ok(())
     }
 

@@ -3,7 +3,10 @@
 //! [`Host::probe`] reads the machine and changes nothing; [`checks`] turns what it read into
 //! a list of verdicts and is a pure function, so it is tested without a machine.
 
+mod credentials;
 mod probe;
+
+pub use credentials::{Credentials, ask};
 
 /// State of a Windows service.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

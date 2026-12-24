@@ -4,7 +4,10 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use base64::Engine;
+use base64::prelude::BASE64_STANDARD;
 use serde::Deserialize;
+use ureq::http::Method;
 
 use crate::{Digest, Error, Image, Manifest, Reference, Store};
 
@@ -73,18 +76,127 @@ impl Platform {
     }
 }
 
+/// Finds the name and the password for a registry, if there are any.
+type SignIn = Box<dyn Fn(&str) -> Option<(String, String)> + Send + Sync>;
+
 /// Client for the registry protocol.
-#[derive(Default)]
 pub struct Registry {
+    agent: ureq::Agent,
+    sign_in: SignIn,
+    /// What to send as `Authorization` for each repository.
     tokens: Mutex<HashMap<String, String>>,
+}
+
+/// What a request carries.
+struct Call<'a> {
+    method: Method,
+    url: &'a str,
+    headers: Vec<(&'static str, String)>,
+    /// To send the same token to the same place, and what to ask to do there.
+    scope: &'a str,
+    actions: &'static str,
 }
 
 type Response = ureq::http::Response<ureq::Body>;
 
 impl Registry {
-    /// A client that is not signed in anywhere.
-    pub fn new() -> Self {
-        Self::default()
+    /// A client that asks `sign_in` for the name and password of a registry.
+    pub fn new(sign_in: impl Fn(&str) -> Option<(String, String)> + Send + Sync + 'static) -> Self {
+        Self {
+            agent: ureq::Agent::config_builder()
+                // A 401 carries the address to ask for a token, so it is not an error.
+                .http_status_as_error(false)
+                .build()
+                .into(),
+            sign_in: Box::new(sign_in),
+            tokens: Mutex::default(),
+        }
+    }
+
+    /// Checks that the registry takes the name and the password.
+    pub fn check(&self, registry: &str) -> Result<(), Error> {
+        let url = format!("{}/v2/", address(registry));
+        let response = self.send(
+            registry,
+            Call {
+                method: Method::GET,
+                url: &url,
+                headers: Vec::new(),
+                scope: "",
+                actions: "",
+            },
+            None,
+        )?;
+        succeed(response, &url).map(drop)
+    }
+
+    /// Sends an image whose manifest is `manifest`, with those of its blobs that the registry
+    /// does not have. `progress` hears about each of them.
+    pub fn push(
+        &self,
+        image: &Reference,
+        manifest: &str,
+        store: &Store,
+        progress: impl Fn(&crate::Descriptor),
+    ) -> Result<(), Error> {
+        let parts: Manifest = serde_json::from_str(manifest)?;
+        let base = format!("{}/v2/{}", address(&image.registry), image.repository);
+        let call = |method, url: &str, headers, body: Option<(&mut dyn Read, u64)>| {
+            self.send(
+                &image.registry,
+                Call {
+                    method,
+                    url,
+                    headers,
+                    scope: &image.repository,
+                    actions: "pull,push",
+                },
+                body,
+            )
+        };
+        for blob in parts.layers.iter().chain([&parts.config]) {
+            let url = format!("{base}/blobs/{}", blob.digest);
+            if call(Method::HEAD, &url, Vec::new(), None)?.status() == 200 {
+                continue;
+            }
+            progress(blob);
+            let url = format!("{base}/blobs/uploads/");
+            let length = ("Content-Length", "0".to_owned());
+            let started = succeed(call(Method::POST, &url, vec![length], None)?, &url)?;
+            let place = started
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| Error::Protocol("nowhere to upload to".into()))?;
+            let place = if place.starts_with('/') {
+                format!("{}{place}", address(&image.registry))
+            } else {
+                place.to_owned()
+            };
+            let mark = if place.contains('?') { '&' } else { '?' };
+            let url = format!("{place}{mark}digest={}", blob.digest);
+            let mut file = std::fs::File::open(store.path(&blob.digest))?;
+            let size = file.metadata()?.len();
+            let kind = ("Content-Type", "application/octet-stream".to_owned());
+            succeed(
+                call(Method::PUT, &url, vec![kind], Some((&mut file, size)))?,
+                &url,
+            )?;
+        }
+        let kind = serde_json::from_str::<serde_json::Value>(manifest)?["mediaType"]
+            .as_str()
+            .unwrap_or("application/vnd.oci.image.manifest.v1+json")
+            .to_owned();
+        let url = format!("{base}/manifests/{}", image.version);
+        let mut body = manifest.as_bytes();
+        let size = body.len() as u64;
+        let sent = call(
+            Method::PUT,
+            &url,
+            vec![("Content-Type", kind)],
+            Some((&mut body, size)),
+        )?;
+        succeed(sent, &url).map(drop)
     }
 
     /// Brings an image and all its blobs into `store`. `progress` hears about each layer that
@@ -198,58 +310,157 @@ impl Registry {
         accept: &str,
         range: Option<&str>,
     ) -> Result<Response, Error> {
-        let host = match image.registry.as_str() {
-            "docker.io" => "registry-1.docker.io",
-            other => other,
-        };
-        let local = host == "localhost" || host.starts_with("localhost:");
-        let scheme = if local { "http" } else { "https" };
-        let url = format!("{scheme}://{host}/v2/{}/{path}", image.repository);
-        let scope = format!("{host}/{}", image.repository);
+        let url = format!(
+            "{}/v2/{}/{path}",
+            address(&image.registry),
+            image.repository
+        );
+        let mut headers = vec![("Accept", accept.to_owned())];
+        headers.extend(range.map(|range| ("Range", range.to_owned())));
+        let response = self.send(
+            &image.registry,
+            Call {
+                method: Method::GET,
+                url: &url,
+                headers,
+                scope: &image.repository,
+                actions: "pull",
+            },
+            None,
+        )?;
+        succeed(response, &url)
+    }
 
-        let request = |token: Option<&String>| {
-            let mut request = ureq::get(&url).header("Accept", accept);
-            if let Some(range) = range {
-                request = request.header("Range", range);
+    /// Sends a request, signing in if the registry asks for it.
+    fn send(
+        &self,
+        registry: &str,
+        call: Call,
+        mut body: Option<(&mut dyn Read, u64)>,
+    ) -> Result<Response, Error> {
+        let host = address(registry);
+        // Some registries take blobs elsewhere, and what they give to sign in is not for there.
+        let ours = call.url.starts_with(&format!("{host}/"));
+        let key = format!("{host} {} {}", call.scope, call.actions);
+        let mut request = |token: Option<&String>| -> Result<Response, Error> {
+            let mut request = ureq::http::Request::builder()
+                .method(call.method.clone())
+                .uri(call.url);
+            for (name, value) in &call.headers {
+                request = request.header(*name, value);
             }
-            if let Some(token) = token {
-                request = request.header("Authorization", format!("Bearer {token}"));
+            if let Some(token) = token.filter(|_| ours) {
+                request = request.header("Authorization", token);
             }
-            // A 401 carries the address to ask for a token, so it must not become an error yet.
-            request
-                .config()
-                .http_status_as_error(false)
-                .build()
-                .call()
-                .map_err(Box::new)
+            let invalid = |e| Error::Protocol(format!("{}: {e}", call.url));
+            let response = match &mut body {
+                None => self.agent.run(request.body(()).map_err(invalid)?),
+                Some((from, size)) => self.agent.run(
+                    request
+                        .header("Content-Length", *size)
+                        .body(ureq::SendBody::from_reader(from))
+                        .map_err(invalid)?,
+                ),
+            };
+            Ok(response.map_err(Box::new)?)
         };
 
-        let known = self
-            .tokens
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&scope)
-            .cloned();
-        let mut response = request(known.as_ref())?;
-        if response.status() == 401 {
-            let challenge = response
-                .headers()
-                .get("www-authenticate")
-                .and_then(|v| v.to_str().ok())
-                .and_then(parse_challenge)
-                .ok_or_else(|| Error::Protocol(format!("{host} asks for an unknown sign-in")))?;
-            let token = fetch_token(&challenge, &image.repository)?;
-            response = request(Some(&token))?;
-            self.tokens
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(scope, token);
+        let tokens = || self.tokens.lock().unwrap_or_else(|e| e.into_inner());
+        let known = tokens().get(&key).cloned();
+        let response = request(known.as_ref())?;
+        if response.status() != 401 || !ours {
+            return Ok(response);
         }
-        if !response.status().is_success() {
-            return Err(Error::Protocol(format!("{} for {url}", response.status())));
+        let known = (self.sign_in)(registry);
+        let header = response
+            .headers()
+            .get("www-authenticate")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let token = if let Some(challenge) = parse_challenge(header) {
+            let token = self.fetch_token(&challenge, call.scope, call.actions, known)?;
+            format!("Bearer {token}")
+        } else if header
+            .get(..5)
+            .is_some_and(|h| h.eq_ignore_ascii_case("basic"))
+        {
+            let known = known.ok_or_else(|| Error::SignIn(registry.into()))?;
+            basic(&known)
+        } else {
+            return Err(Error::Protocol(format!(
+                "{host} asks for an unknown sign-in"
+            )));
+        };
+        // A body is only sent after another request to the same place, so it is still whole.
+        let response = request(Some(&token))?;
+        if response.status() == 401 || response.status() == 403 {
+            return Err(Error::SignIn(registry.into()));
         }
+        tokens().insert(key, token);
         Ok(response)
     }
+
+    fn fetch_token(
+        &self,
+        challenge: &Challenge,
+        repository: &str,
+        actions: &str,
+        known: Option<(String, String)>,
+    ) -> Result<String, Error> {
+        #[derive(Deserialize)]
+        struct Token {
+            // Docker Hub sends both names, other registries only one.
+            token: Option<String>,
+            access_token: Option<String>,
+        }
+        let mut request = self.agent.get(&challenge.realm);
+        if !repository.is_empty() {
+            request = request.query("scope", format!("repository:{repository}:{actions}"));
+        }
+        if let Some(service) = &challenge.service {
+            request = request.query("service", service);
+        }
+        if let Some(known) = &known {
+            request = request.header("Authorization", basic(known));
+        }
+        let response = request.call().map_err(Box::new)?;
+        if response.status() == 401 || response.status() == 403 {
+            return Err(Error::SignIn(challenge.service.clone().unwrap_or_default()));
+        }
+        let mut body = Vec::new();
+        succeed(response, &challenge.realm)?
+            .body_mut()
+            .as_reader()
+            .take(DOCUMENT_LIMIT)
+            .read_to_end(&mut body)?;
+        let answer: Token = serde_json::from_slice(&body)?;
+        answer
+            .token
+            .or(answer.access_token)
+            .ok_or_else(|| Error::Protocol("the sign-in answer has no token".into()))
+    }
+}
+
+fn basic((user, password): &(String, String)) -> String {
+    let text = BASE64_STANDARD.encode(format!("{user}:{password}"));
+    format!("Basic {text}")
+}
+
+fn succeed(response: Response, url: &str) -> Result<Response, Error> {
+    if response.status().is_success() {
+        return Ok(response);
+    }
+    Err(Error::Protocol(format!("{} for {url}", response.status())))
+}
+
+/// Where a registry answers. Only one in this computer may do without encryption.
+fn address(registry: &str) -> String {
+    let host = match registry {
+        "docker.io" => "registry-1.docker.io",
+        other => other,
+    };
+    let local = host == "localhost" || host.starts_with("localhost:");
+    format!("{}://{host}", if local { "http" } else { "https" })
 }
 
 #[derive(Deserialize)]
@@ -275,33 +486,6 @@ fn parse_challenge(header: &str) -> Option<Challenge> {
         realm: field("realm").filter(|r| r.starts_with("https://"))?,
         service: field("service"),
     })
-}
-
-fn fetch_token(challenge: &Challenge, repository: &str) -> Result<String, Error> {
-    #[derive(Deserialize)]
-    struct Token {
-        // Docker Hub sends both names, other registries only one.
-        token: Option<String>,
-        access_token: Option<String>,
-    }
-    let mut request =
-        ureq::get(&challenge.realm).query("scope", format!("repository:{repository}:pull"));
-    if let Some(service) = &challenge.service {
-        request = request.query("service", service);
-    }
-    let mut body = Vec::new();
-    request
-        .call()
-        .map_err(Box::new)?
-        .body_mut()
-        .as_reader()
-        .take(DOCUMENT_LIMIT)
-        .read_to_end(&mut body)?;
-    let answer: Token = serde_json::from_slice(&body)?;
-    answer
-        .token
-        .or(answer.access_token)
-        .ok_or_else(|| Error::Protocol("the sign-in answer has no token".into()))
 }
 
 #[cfg(test)]
@@ -358,10 +542,127 @@ mod tests {
         assert_eq!(parse_challenge("Basic realm=\"x\""), None);
     }
 
+    /// A registry in this computer that takes and gives images, asks for a password, and cuts
+    /// each download the first time.
+    fn serve(listener: std::net::TcpListener) {
+        use std::io::{BufRead, BufReader, Write};
+        let blobs = Mutex::new(HashMap::<String, Vec<u8>>::new());
+        let cut = Mutex::new(HashMap::<String, ()>::new());
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut lines = Vec::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+                lines.push(line.trim().to_owned());
+            }
+            let header = |name: &str| {
+                lines.iter().find_map(|l| {
+                    let (key, value) = l.split_once(':')?;
+                    key.eq_ignore_ascii_case(name)
+                        .then(|| value.trim().to_owned())
+                })
+            };
+            let Some(first) = lines.first() else { continue };
+            let mut words = first.split(' ');
+            let (method, path) = (words.next().unwrap(), words.next().unwrap());
+            let size = header("content-length").map_or(0, |n| n.parse().unwrap());
+            let mut body = vec![0; size];
+            reader.read_exact(&mut body).unwrap();
+            let mut answer = |status: &str, headers: &str, body: &[u8], announced: usize| {
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {announced}\r\nConnection: close\r\n{headers}\r\n"
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(body);
+            };
+            // ana:secreto
+            if header("authorization").as_deref() != Some("Basic YW5hOnNlY3JldG8=") {
+                answer("401 No", "WWW-Authenticate: Basic realm=\"x\"\r\n", b"", 0);
+                continue;
+            }
+            let name = path.rsplit(['/', '=']).next().unwrap().to_owned();
+            let mut blobs = blobs.lock().unwrap();
+            match (method, blobs.get(&name)) {
+                ("POST", _) => answer("202 Go on", "Location: /v2/up?state=1\r\n", b"", 0),
+                ("PUT", _) => {
+                    blobs.insert(name, body);
+                    answer("201 Made", "", b"", 0);
+                }
+                (_, None) => answer("404 Not here", "", b"", 0),
+                ("HEAD", Some(blob)) => answer("200 OK", "", b"", blob.len()),
+                (_, Some(blob)) => match header("range") {
+                    Some(range) => {
+                        let start = range["bytes=".len()..range.len() - 1].parse().unwrap();
+                        answer("206 Rest", "", &blob[start..], blob.len() - start);
+                    }
+                    None if path.contains("/blobs/")
+                        && cut.lock().unwrap().insert(name, ()).is_none() =>
+                    {
+                        answer("200 OK", "", &blob[..blob.len() / 2], blob.len());
+                    }
+                    None => answer("200 OK", "", blob, blob.len()),
+                },
+            }
+        }
+    }
+
+    #[test]
+    fn an_image_goes_and_comes_back_even_with_cuts() {
+        let listener = std::net::TcpListener::bind("localhost:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || serve(listener));
+        let root = std::env::temp_dir().join(format!("silobox-push-{}", std::process::id()));
+        let from = Store::open(&root.join("from")).unwrap();
+        let to = Store::open(&root.join("to")).unwrap();
+        let config = br#"{"os":"windows"}"#;
+        let layer: Vec<u8> = (0..100_000_u32).flat_map(u32::to_le_bytes).collect();
+        let part = |bytes: &[u8]| crate::Descriptor {
+            media_type: "x".into(),
+            digest: from.put(bytes).unwrap(),
+            size: bytes.len() as u64,
+        };
+        let manifest = serde_json::to_string(&Manifest {
+            config: part(config),
+            layers: vec![part(&layer)],
+        })
+        .unwrap();
+        let image: Reference = format!("localhost:{port}/app:1").parse().unwrap();
+        let registry =
+            |password: &'static str| Registry::new(move |_| Some(("ana".into(), password.into())));
+        let refused = registry("otra").push(&image, &manifest, &from, |_| {});
+        assert!(matches!(refused, Err(Error::SignIn(_))), "{refused:?}");
+        registry("secreto").check(&image.registry).unwrap_err();
+        let sent = AtomicUsize::new(0);
+        let push = || {
+            registry("secreto").push(&image, &manifest, &from, |_| {
+                sent.fetch_add(1, Ordering::Relaxed);
+            })
+        };
+        push().unwrap();
+        // The second time everything is there.
+        push().unwrap();
+        assert_eq!(sent.load(Ordering::Relaxed), 2);
+        let platform = Platform {
+            os: "windows".into(),
+            architecture: "amd64".into(),
+            max_build: None,
+        };
+        let back = registry("secreto")
+            .pull(&image, &platform, &to, |_| {})
+            .unwrap();
+        let layer_back = std::fs::read(to.path(&back.manifest.layers[0].digest)).unwrap();
+        assert!(layer_back == layer);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     #[ignore = "needs the network"]
     fn manifests_from_real_registries() {
-        let registry = Registry::new();
+        let registry = Registry::new(|_| None);
         for name in ["nanoserver:ltsc2025", "alpine"] {
             let image: Reference = name.parse().unwrap();
             let (kind, _) = registry.manifest(&image, &image.version).unwrap();

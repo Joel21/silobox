@@ -14,7 +14,7 @@ use silobox_engine_windows::{
     Staged, create_private_dir, create_volume_dir, delete_network, destroy_layer,
     discard_abandoned, discard_connection, enable_layer_privileges, import, unmount_abandoned,
 };
-use silobox_host::Host;
+use silobox_host::{Credentials, Host};
 use silobox_oci::{Descriptor, Digest, Image, Platform, Reference, Registry, Store};
 
 use crate::Failure;
@@ -59,7 +59,7 @@ impl Home {
             max_build: Some(Host::build_number()),
         };
         Ok(
-            Registry::new().pull(reference, &platform, &self.store()?, |layer| {
+            registry().pull(reference, &platform, &self.store()?, |layer| {
                 eprintln!(
                     "silobox: downloading {} ({} MB)",
                     &layer.digest.hex()[..12],
@@ -374,6 +374,15 @@ pub fn chain(layers: &[Descriptor]) -> impl Iterator<Item = Digest> {
             *parent = Some(id.clone());
             Some(id)
         })
+}
+
+/// A client that signs in with what `silobox login` keeps.
+pub fn registry() -> Registry {
+    Registry::new(|host| {
+        // Without them the registry will say that it wants some.
+        let known = Credentials::load(host).ok()??;
+        Some((known.user, known.password))
+    })
 }
 
 /// Repeats what fails while a container is still stopping, for up to 10 seconds.

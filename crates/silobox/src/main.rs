@@ -1,5 +1,6 @@
 //! Command line of silobox.
 
+mod archive;
 mod arguments;
 mod attach;
 mod builder;
@@ -16,7 +17,8 @@ mod record;
 
 use std::process::ExitCode;
 
-use silobox_host::{Host, Verdict, checks};
+use silobox_host::{Credentials, Host, Verdict, ask, checks};
+use silobox_oci::Registry;
 
 use crate::arguments::{Options, UsageError, parse_build, parse_exec, parse_run};
 use crate::home::{Home, lock_container};
@@ -47,6 +49,13 @@ Containers:
 Images and volumes:
   pull     Download an image
   build    Build an image from a Dockerfile
+  push     Send images to their registry
+  tag      Give an image one more name: tag IMAGE NAME
+  save     Write images to a file: save -o FILE IMAGE...
+  load     Bring the images in a file written by save, or by Docker 25 or later
+  login    Sign in to a registry: login [-u USER] [REGISTRY]; it asks for the
+           password, or reads it from its input
+  logout   Forget the password of a registry
   images   List images; -q, only names
   rmi      Delete images; their files go with the next prune
   volume   ls, or rm NAME...
@@ -62,7 +71,7 @@ Other:
   help     Print this, or the options of `run`, `exec`, `build`
            or `compose`
 
-Everything but doctor, version and help needs administrator rights.";
+Everything but doctor, login, logout, version and help needs administrator rights.";
 
 const RUN_USAGE: &str = "\
 Usage: silobox run [OPTIONS] IMAGE [COMMAND [ARGUMENT...]]
@@ -244,6 +253,59 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
             let _using = home.using()?;
             home.pull(&reference)?;
             print_line(&reference.to_string());
+        }
+        "push" => {
+            let options = Options::parse(rest, &[], &[])?;
+            let names = options.names(1..=usize::MAX)?;
+            let home = Home::open()?;
+            each(names, |name| home.push(name))?;
+        }
+        "tag" => {
+            let options = Options::parse(rest, &[], &[])?;
+            let names = options.names(2..=2)?;
+            Home::open()?.tag(&names[0], &names[1])?;
+        }
+        "save" => {
+            let options = Options::parse(rest, &[], &["-o"])?;
+            let file = options
+                .value("-o")
+                .ok_or_else(|| UsageError("save needs a file: -o FILE".into()))?;
+            Home::open()?.save(options.names(1..=usize::MAX)?, file.as_ref())?;
+        }
+        "load" => {
+            // -i, as in Docker, or the file alone.
+            let options = Options::parse(rest, &[], &["-i"])?;
+            let names = options.names(0..=1)?;
+            let file = options
+                .value("-i")
+                .or(names.first().map(String::as_str))
+                .ok_or_else(|| UsageError("load needs a file".into()))?;
+            for name in Home::open()?.load(file.as_ref())? {
+                print_line(&name);
+            }
+        }
+        "login" => {
+            let options = Options::parse(rest, &["--password-stdin"], &["-u"])?;
+            let names = options.names(0..=1)?;
+            let registry = names.first().map_or("docker.io", String::as_str);
+            let user = match options.value("-u") {
+                Some(user) => user.to_owned(),
+                None => ask("User", false)?,
+            };
+            let password = ask("Password", true)?;
+            let known = Credentials { user, password };
+            let pair = (known.user.clone(), known.password.clone());
+            Registry::new(move |_| Some(pair.clone())).check(registry)?;
+            known.save(registry)?;
+            print_line(&format!("signed in to {registry}"));
+        }
+        "logout" => {
+            let options = Options::parse(rest, &[], &[])?;
+            let names = options.names(0..=1)?;
+            let registry = names.first().map_or("docker.io", String::as_str);
+            if !Credentials::forget(registry)? {
+                return Err(format!("not signed in to {registry}").into());
+            }
         }
         "build" => {
             let build = parse_build(rest)?;

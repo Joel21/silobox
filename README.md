@@ -16,8 +16,8 @@ silobox compose up -d
 
 ## What works
 
-- **Images**: `pull`, `images`, `rmi`, with several layers and downloads that resume. Public
-  registries only.
+- **Images**: `pull`, `push`, `tag`, `images`, `rmi`, with downloads that resume; `login` for private
+  registries, with the password kept by Windows; `save` and `load` for files that Docker reads too.
 - **Containers**: in the foreground, with a terminal (`-it`) or in the background (`-d`); `ps`,
   `logs`, `exec`, `stop`, `start`, `restart`, `wait`, `rm`, `inspect`, `stats`; restart policies,
   health checks, memory and CPU limits.
@@ -30,8 +30,7 @@ silobox compose up -d
 - **`compose`**: services that find each other by name, dependencies with conditions, volumes and
   builds. What a file asks for and silobox cannot do is refused, or reported and left out.
 
-Not there yet: private registries, `push`, choosing one graphics card, and starting containers
-with Windows.
+Not there yet: choosing one graphics card, and starting containers with Windows.
 
 ## Install
 

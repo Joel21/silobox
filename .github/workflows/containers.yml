@@ -47,4 +47,23 @@ jobs:
           sb build -t test context
           $text = (sb run --network none test) -join ' '
           if ($text -notmatch 'copied' -or $text -notmatch 'made') { throw $text }
+          sb tag test other:1
+          sb save -o images.tar test other:1
+          sb rmi test other:1
+          sb prune
+          sb load images.tar
+          if (((sb run --network none other:1) -join ' ') -notmatch 'made') { throw 'load' }
           if (sb ps -a -q) { throw 'something is left' }
+      - name: Docker reads what silobox writes, and the other way round
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          Set-Alias sb "$pwd\target\release\silobox.exe"
+          docker version --format '{{.Server.Version}}'
+          docker load -i images.tar
+          $text = (docker run --rm --isolation process library/other:1) -join ' '
+          if ($text -notmatch 'made') { throw $text }
+          docker tag library/other:1 from-docker:1
+          docker save -o docker.tar from-docker:1
+          sb load docker.tar
+          if (((sb run --network none from-docker:1) -join ' ') -notmatch 'made') { throw 'from docker' }

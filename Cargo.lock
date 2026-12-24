@@ -555,6 +555,7 @@ dependencies = [
  "silobox-engine-windows",
  "silobox-host",
  "silobox-oci",
+ "tar",
 ]
 
 [[package]]
@@ -581,6 +582,7 @@ dependencies = [
 name = "silobox-oci"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "serde",
  "serde_json",
  "sha2",

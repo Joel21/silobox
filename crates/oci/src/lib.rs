@@ -27,6 +27,9 @@ pub enum Error {
     /// The registry answered something unexpected.
     #[error("registry: {0}")]
     Protocol(String),
+    /// The registry wants a name and a password, or others.
+    #[error("{0} does not let you in: sign in with `silobox login`")]
+    SignIn(String),
     /// What arrived is not what was asked for.
     #[error("{expected} arrived as {actual}")]
     Mismatch {
