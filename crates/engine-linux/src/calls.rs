@@ -1,0 +1,699 @@
+//! The system calls.
+
+use std::sync::LazyLock;
+use std::time::Duration;
+
+use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+
+use crate::errno::Errno;
+use crate::files::{self, CLOSE_ON_EXEC, READ_WRITE, What, random};
+use crate::memory::{PAGE, Rights};
+use crate::thread::Block;
+use crate::tree::{Id, Kind, Node, Tree, now};
+use crate::{Answer, Process, process};
+
+/// Stands for the current directory in the place of a descriptor.
+const HERE: i32 = -100;
+const PROCESS_ID: u64 = 1;
+
+/// Whether to tell every call on the standard error, to look for mistakes in this engine.
+static TRACE: LazyLock<bool> = LazyLock::new(|| std::env::var_os("SILOBOX_TRACE").is_some());
+
+/// Serves the system call in the registers of `block`.
+pub unsafe extern "C" fn serve(block: *mut Block) {
+    // SAFETY: only `thread::enter` calls here, with the block of this thread.
+    let block = unsafe { &mut *block };
+    let r = &block.registers;
+    let number = r.rax;
+    let a = [r.rdi, r.rsi, r.rdx, r.r10, r.r8, r.r9];
+    let answer = match number {
+        // exit, exit_group
+        60 | 231 => {
+            block.leave(a[0] as i32 & 0xff);
+            Ok(0)
+        }
+        158 => arch_prctl(block, a),
+        // nanosleep, clock_nanosleep: without the lock.
+        35 => sleep(0, 0, a[0]),
+        230 => sleep(a[0], a[1], a[2]),
+        _ => process(|p| p.serve(number, a)),
+    };
+    if *TRACE {
+        eprintln!("[{number}] {a:x?} = {answer:x?}");
+    }
+    block.registers.rax = match answer {
+        Ok(value) => value,
+        Err(error) => i64::from(-error.0).cast_unsigned(),
+    };
+}
+
+fn arch_prctl(block: &mut Block, a: [u64; 6]) -> Answer {
+    match a[0] {
+        0x1002 if a[1] >> 47 == 0 => {
+            block.set_pointer(a[1]);
+            Ok(0)
+        }
+        0x1002 => Err(Errno::PERM),
+        0x1003 => {
+            let pointer = block.pointer();
+            process(|p| p.memory.put(a[1], &pointer.to_le_bytes())).map(|()| 0)
+        }
+        _ => Err(Errno::INVAL),
+    }
+}
+
+fn sleep(clock: u64, flags: u64, address: u64) -> Answer {
+    let (seconds, nanoseconds) =
+        process(|p| Ok::<_, Errno>((p.memory.number(address)?, p.memory.number(address + 8)?)))?;
+    if seconds > i64::MAX as u64 || nanoseconds >= 1_000_000_000 {
+        return Err(Errno::INVAL);
+    }
+    let mut time = Duration::new(seconds, nanoseconds as u32);
+    if flags & 1 != 0 {
+        let (seconds, nanoseconds) = clock_time(clock)?;
+        time = time.saturating_sub(Duration::new(seconds.cast_unsigned(), nanoseconds));
+    }
+    std::thread::sleep(time);
+    Ok(0)
+}
+
+/// What a clock says, in seconds and nanoseconds.
+fn clock_time(clock: u64) -> Result<(i64, u32), Errno> {
+    match clock {
+        // The time of day, also the coarse one and the one of the calendar.
+        0 | 5 | 11 => Ok(now()),
+        // Time since the start, in all its kinds, and the one of the process.
+        1..=4 | 6 | 7 => {
+            let (mut count, mut second) = (0, 1);
+            // SAFETY: writes on two numbers.
+            unsafe {
+                QueryPerformanceCounter(&mut count);
+                QueryPerformanceFrequency(&mut second);
+            }
+            let rest = i128::from(count % second) * 1_000_000_000 / i128::from(second);
+            Ok((count / second, rest as u32))
+        }
+        _ => Err(Errno::INVAL),
+    }
+}
+
+/// Writes a structure of numbers of several sizes.
+#[derive(Default)]
+struct Structure(Vec<u8>);
+
+impl Structure {
+    fn u16(mut self, value: u16) -> Self {
+        self.0.extend(value.to_le_bytes());
+        self
+    }
+    fn u32(mut self, value: u32) -> Self {
+        self.0.extend(value.to_le_bytes());
+        self
+    }
+    fn u64(mut self, value: u64) -> Self {
+        self.0.extend(value.to_le_bytes());
+        self
+    }
+    fn time(self, (seconds, nanoseconds): (i64, u32)) -> Self {
+        self.u64(seconds.cast_unsigned())
+            .u64(u64::from(nanoseconds))
+    }
+    fn zeros(mut self, size: usize) -> Self {
+        self.0.resize(size, 0);
+        self
+    }
+}
+
+/// What `stat` and `statx` tell.
+struct Facts {
+    number: u64,
+    names: u64,
+    mode: u32,
+    user: u32,
+    group: u32,
+    device: (u32, u32),
+    size: u64,
+    changed: (i64, u32),
+}
+
+impl Facts {
+    fn of(tree: &Tree, id: Id) -> Self {
+        let node = tree.node(id);
+        Self {
+            number: id as u64 + 1,
+            names: u64::from(node.names),
+            mode: node.type_bits() | node.mode,
+            user: node.user,
+            group: node.group,
+            device: match node.kind {
+                Kind::Device(crate::tree::Device::Null) => (1, 3),
+                Kind::Device(crate::tree::Device::Zero) => (1, 5),
+                Kind::Device(crate::tree::Device::Random) => (1, 9),
+                _ => (0, 0),
+            },
+            size: match &node.kind {
+                Kind::File(contents) => contents.len() as u64,
+                Kind::Link(target) => target.len() as u64,
+                Kind::Directory(..) => PAGE,
+                Kind::Device(_) => 0,
+            },
+            changed: node.changed,
+        }
+    }
+
+    /// Of the standard ones, which look like pipes.
+    fn standard() -> Self {
+        Self {
+            number: 0,
+            names: 1,
+            mode: 0o010_600,
+            user: 0,
+            group: 0,
+            device: (0, 0),
+            size: 0,
+            changed: now(),
+        }
+    }
+
+    fn stat(&self) -> Vec<u8> {
+        Structure::default()
+            .u64(1)
+            .u64(self.number)
+            .u64(self.names)
+            .u32(self.mode)
+            .u32(self.user)
+            .u32(self.group)
+            .u32(0)
+            .u64(u64::from(self.device.0 << 8 | self.device.1))
+            .u64(self.size)
+            .u64(PAGE)
+            .u64(self.size.div_ceil(512))
+            .time(self.changed)
+            .time(self.changed)
+            .time(self.changed)
+            .zeros(144)
+            .0
+    }
+
+    fn statx(&self) -> Vec<u8> {
+        let mut out = Structure::default()
+            .u32(0x7ff)
+            .u32(PAGE as u32)
+            .u64(0)
+            .u32(self.names as u32)
+            .u32(self.user)
+            .u32(self.group)
+            .u16(self.mode as u16)
+            .u16(0)
+            .u64(self.number)
+            .u64(self.size)
+            .u64(self.size.div_ceil(512))
+            .u64(0);
+        for _ in 0..4 {
+            out = out.time(self.changed);
+        }
+        out.u32(self.device.0)
+            .u32(self.device.1)
+            .u32(0)
+            .u32(1)
+            .zeros(256)
+            .0
+    }
+}
+
+impl Process {
+    /// Where a path starts, for calls that take a descriptor with it.
+    fn from(&self, descriptor: u64, path: &str) -> Result<Id, Errno> {
+        if descriptor as i32 == HERE || path.starts_with('/') {
+            Ok(self.files.current)
+        } else {
+            let id = self.files.node(descriptor).map_err(|e| match e {
+                Errno::INVAL => Errno::NOTDIR,
+                other => other,
+            })?;
+            Ok(id)
+        }
+    }
+
+    fn find(&self, descriptor: u64, path: u64, follow: bool) -> Result<Id, Errno> {
+        let path = self.memory.text(path)?;
+        self.tree.find(self.from(descriptor, &path)?, &path, follow)
+    }
+
+    fn facts(&self, descriptor: u64, path: u64, flags: u64) -> Result<Facts, Errno> {
+        const EMPTY: u64 = 0x1000;
+        const NO_FOLLOW: u64 = 0x100;
+        if flags & EMPTY != 0 && (path == 0 || self.memory.text(path)?.is_empty()) {
+            if descriptor as i32 == HERE {
+                return Ok(Facts::of(&self.tree, self.files.current));
+            }
+            return Ok(match self.files.what(descriptor)? {
+                What::Node(id) => Facts::of(&self.tree, id),
+                What::Standard(_) => Facts::standard(),
+            });
+        }
+        let id = self.find(descriptor, path, flags & NO_FOLLOW == 0)?;
+        Ok(Facts::of(&self.tree, id))
+    }
+
+    fn open(&mut self, from: u64, path: u64, flags: u64, mode: u64) -> Answer {
+        let path = self.memory.text(path)?;
+        let from = self.from(from, &path)?;
+        self.files
+            .open(&mut self.tree, from, &path, flags as u32, mode as u32)
+    }
+
+    fn make(&mut self, from: u64, path: u64, kind: Option<Kind>, mode: u64) -> Answer {
+        let path = self.memory.text(path)?;
+        let from = self.from(from, &path)?;
+        let (directory, name) = self.tree.place(from, &path)?;
+        if self.tree.entries(directory)?.contains_key(name) {
+            return Err(Errno::EXIST);
+        }
+        let kind = kind.unwrap_or_else(|| self.tree.directory(directory));
+        let mode = match kind {
+            Kind::Link(_) => 0o777,
+            _ => mode as u32 & 0o7777 & !self.files.mask,
+        };
+        self.tree.add(directory, name, Node::new(kind, mode))?;
+        Ok(0)
+    }
+
+    fn unlink(&mut self, from: u64, path: u64, directory_wanted: bool) -> Answer {
+        let path = self.memory.text(path)?;
+        let from = self.from(from, &path)?;
+        let (directory, name) = self.tree.place(from, &path)?;
+        self.tree.remove(directory, name, directory_wanted)?;
+        Ok(0)
+    }
+
+    fn link(&mut self, old: (u64, u64), new: (u64, u64), flags: u64) -> Answer {
+        let id = self.find(old.0, old.1, flags & 0x400 != 0)?;
+        if self.tree.entries(id).is_ok() {
+            return Err(Errno::PERM);
+        }
+        let path = self.memory.text(new.1)?;
+        let from = self.from(new.0, &path)?;
+        let (directory, name) = self.tree.place(from, &path)?;
+        if self.tree.entries(directory)?.contains_key(name) {
+            return Err(Errno::EXIST);
+        }
+        self.tree.name(directory, name, id)?;
+        Ok(0)
+    }
+
+    fn rename(&mut self, old: (u64, u64), new: (u64, u64), flags: u64) -> Answer {
+        let (a, b) = (self.memory.text(old.1)?, self.memory.text(new.1)?);
+        let from = self.tree.place(self.from(old.0, &a)?, &a)?;
+        let to = self.tree.place(self.from(new.0, &b)?, &b)?;
+        match flags {
+            0 => {}
+            // Only if there is nothing.
+            1 if self.tree.entries(to.0)?.contains_key(to.1) => return Err(Errno::EXIST),
+            1 => {}
+            _ => return Err(Errno::INVAL),
+        }
+        self.tree.rename(from, to)?;
+        Ok(0)
+    }
+
+    fn read_link(&mut self, from: u64, path: u64, to: u64, size: u64) -> Answer {
+        let id = self.find(from, path, false)?;
+        let Kind::Link(target) = &self.tree.node(id).kind else {
+            return Err(Errno::INVAL);
+        };
+        let size = size.min(target.len() as u64);
+        self.memory.put(to, &target.as_bytes()[..size as usize])?;
+        Ok(size)
+    }
+
+    fn change_owner(&mut self, id: Id, user: u64, group: u64) -> Answer {
+        let node = self.tree.node_mut(id);
+        for (place, value) in [(&mut node.user, user), (&mut node.group, group)] {
+            // All ones: leave it as it is.
+            if value as u32 != u32::MAX {
+                *place = value as u32;
+            }
+        }
+        Ok(0)
+    }
+
+    /// Reads or writes a list of buffers.
+    fn vector(
+        &mut self,
+        list: u64,
+        count: u64,
+        mut one: impl FnMut(&mut Self, u64, u64) -> Answer,
+    ) -> Answer {
+        if count > 1024 {
+            return Err(Errno::INVAL);
+        }
+        let mut done = 0;
+        for i in 0..count {
+            let address = self.memory.number(list + i * 16)?;
+            let size = self.memory.number(list + i * 16 + 8)?;
+            if size == 0 {
+                continue;
+            }
+            match one(self, address, size) {
+                Ok(part) => {
+                    done += part;
+                    if part < size {
+                        break;
+                    }
+                }
+                Err(error) if done == 0 => return Err(error),
+                Err(_) => break,
+            }
+        }
+        Ok(done)
+    }
+
+    fn read(&mut self, descriptor: u64, to: u64, size: u64, at: Option<u64>) -> Answer {
+        let buffer = self.memory.write(to, size)?;
+        self.files.read(&self.tree, descriptor, buffer, at)
+    }
+
+    fn write(&mut self, descriptor: u64, from: u64, size: u64, at: Option<u64>) -> Answer {
+        let bytes = self.memory.read(from, size)?;
+        self.files.write(&mut self.tree, descriptor, bytes, at)
+    }
+
+    fn map(&mut self, a: [u64; 6]) -> Answer {
+        const SHARED: u64 = 1;
+        const FIXED: u64 = 0x10;
+        const ANONYMOUS: u64 = 0x20;
+        const NO_REPLACE: u64 = 0x10_0000;
+        let [address, size, rights, flags, descriptor, offset] = a;
+        let rights = Rights(rights as u32 & 7);
+        let end = crate::memory::pages(size)?
+            .checked_add(address)
+            .ok_or(Errno::NOMEM)?;
+        let at = if flags & NO_REPLACE != 0 {
+            if !self.memory.is_free(&(address..end)) {
+                return Err(Errno::EXIST);
+            }
+            Some(address)
+        } else {
+            (flags & FIXED != 0).then_some(address)
+        };
+        if at.is_some_and(|at| at % PAGE != 0) || offset % PAGE != 0 {
+            return Err(Errno::INVAL);
+        }
+        if flags & ANONYMOUS != 0 {
+            return self.memory.map(at, size, rights);
+        }
+        let id = self.files.node(descriptor).map_err(|e| match e {
+            Errno::INVAL => Errno::NODEV,
+            other => other,
+        })?;
+        let Kind::File(contents) = &self.tree.node(id).kind else {
+            return Err(Errno::NODEV);
+        };
+        // Changes would have to reach the file. Not yet.
+        if flags & SHARED != 0 && self.files.flags(descriptor)? & READ_WRITE != 0 {
+            return Err(Errno::NODEV);
+        }
+        let contents = contents.get(offset as usize..).unwrap_or_default();
+        self.memory.map_with(at, size, rights, contents)
+    }
+
+    /// `poll`. Files are always ready, and so is, for now, what silobox was started with: reading
+    /// from it waits.
+    fn poll(&mut self, list: u64, count: u64) -> Answer {
+        const READY: u16 = 1 | 4;
+        const NOT_OPEN: u16 = 0x20;
+        if count > files::MOST as u64 {
+            return Err(Errno::INVAL);
+        }
+        let mut ready = 0;
+        for i in 0..count {
+            let entry = self.memory.number(list + i * 8)?;
+            let descriptor = entry as u32;
+            let wanted = (entry >> 32) as u16;
+            let found = if descriptor.cast_signed() < 0 {
+                0
+            } else if self.files.what(u64::from(descriptor)).is_ok() {
+                wanted & READY
+            } else {
+                NOT_OPEN
+            };
+            ready += u64::from(found != 0);
+            self.memory.put(list + i * 8 + 6, &found.to_le_bytes())?;
+        }
+        Ok(ready)
+    }
+
+    fn control(&mut self, a: [u64; 6]) -> Answer {
+        match a[1] {
+            0 => self.files.copy(a[0], a[2], false),
+            1030 => self.files.copy(a[0], a[2], true),
+            1 => self.files.closes_on_exec(a[0]).map(u64::from),
+            2 => self
+                .files
+                .set_close_on_exec(a[0], a[2] & 1 != 0)
+                .map(|()| 0),
+            3 => self.files.flags(a[0]).map(u64::from),
+            4 => self.files.set_flags(a[0], a[2] as u32).map(|()| 0),
+            _ => Err(Errno::INVAL),
+        }
+    }
+
+    fn put(&mut self, address: u64, bytes: &[u8]) -> Answer {
+        self.memory.put(address, bytes).map(|()| 0)
+    }
+
+    fn names(&mut self, address: u64) -> Answer {
+        let mut out = Vec::new();
+        for (i, name) in [
+            "Linux",
+            "silobox",
+            "6.6.0",
+            "#1 SMP silobox",
+            "x86_64",
+            "(none)",
+        ]
+        .iter()
+        .enumerate()
+        {
+            out.extend(name.as_bytes());
+            out.resize((i + 1) * 65, 0);
+        }
+        self.put(address, &out)
+    }
+
+    fn limits(&mut self, which: u64, address: u64) -> Answer {
+        if address == 0 {
+            return Ok(0);
+        }
+        let limit = match which {
+            // Size of the stack and descriptors.
+            3 => 8 << 20,
+            7 => files::MOST as u64,
+            _ => u64::MAX,
+        };
+        self.put(address, &Structure::default().u64(limit).u64(limit).0)
+    }
+
+    #[allow(clippy::too_many_lines, reason = "a line or two for each call")]
+    fn serve(&mut self, number: u64, a: [u64; 6]) -> Answer {
+        const HERE: u64 = self::HERE as u64;
+        match number {
+            0 => self.read(a[0], a[1], a[2], None),
+            1 => self.write(a[0], a[1], a[2], None),
+            2 => self.open(HERE, a[0], a[1], a[2]),
+            257 => self.open(a[0], a[1], a[2], a[3]),
+            3 => self.files.close(&mut self.tree, a[0]).map(|()| 0),
+            // stat, fstat, lstat, newfstatat
+            4 => self
+                .facts(HERE, a[0], 0)
+                .and_then(|f| self.put(a[1], &f.stat())),
+            5 => self
+                .facts(a[0], 0, 0x1000)
+                .and_then(|f| self.put(a[1], &f.stat())),
+            6 => self
+                .facts(HERE, a[0], 0x100)
+                .and_then(|f| self.put(a[1], &f.stat())),
+            262 => self
+                .facts(a[0], a[1], a[3])
+                .and_then(|f| self.put(a[2], &f.stat())),
+            332 => self
+                .facts(a[0], a[1], a[2])
+                .and_then(|f| self.put(a[4], &f.statx())),
+            7 | 271 => self.poll(a[0], a[1]),
+            8 => self.files.seek(&self.tree, a[0], a[1].cast_signed(), a[2]),
+            9 => self.map(a),
+            10 => {
+                let end = a[0]
+                    .checked_add(crate::memory::pages(a[1])?)
+                    .ok_or(Errno::NOMEM)?;
+                self.memory
+                    .protect(a[0]..end, Rights(a[2] as u32 & 7))
+                    .map(|()| 0)
+            }
+            11 => {
+                let end = a[0]
+                    .checked_add(crate::memory::pages(a[1])?)
+                    .ok_or(Errno::INVAL)?;
+                self.memory.unmap(a[0]..end).map(|()| 0)
+            }
+            12 => Ok(self.memory.brk(a[0])),
+            // rt_sigaction, rt_sigprocmask, sigaltstack: accepted, as no signal can come yet.
+            13 | 14 | 131 => {
+                let size = [32, a[3].min(8), 24][if number == 131 {
+                    2
+                } else {
+                    number as usize - 13
+                }];
+                if number != 131 && a[2] != 0 {
+                    self.put(a[2], &vec![0; size as usize])?;
+                }
+                Ok(0)
+            }
+            // ioctl: there is no terminal yet.
+            16 => self.files.what(a[0]).and(Err(Errno::NOTTY)),
+            17 => self.read(a[0], a[1], a[2], Some(a[3])),
+            18 => self.write(a[0], a[1], a[2], Some(a[3])),
+            19 => self.vector(a[1], a[2], |p, at, size| p.read(a[0], at, size, None)),
+            20 => self.vector(a[1], a[2], |p, at, size| p.write(a[0], at, size, None)),
+            // access, faccessat, faccessat2
+            21 => self.find(HERE, a[0], true).map(|_| 0),
+            269 | 439 => self.find(a[0], a[1], true).map(|_| 0),
+            // sched_yield, madvise, fsync, fdatasync, flock, fadvise64
+            24 | 28 | 74 | 75 | 73 | 221 => Ok(0),
+            32 => self.files.copy(a[0], 0, false),
+            33 => self.files.copy_to(&mut self.tree, a[0], a[1], false),
+            292 if a[0] == a[1] => Err(Errno::INVAL),
+            292 => {
+                let close = a[2] as u32 & CLOSE_ON_EXEC != 0;
+                self.files.copy_to(&mut self.tree, a[0], a[1], close)
+            }
+            // getpid, gettid, getpgrp, getpgid, getsid, set_tid_address
+            39 | 186 | 111 | 121 | 124 | 218 => Ok(PROCESS_ID),
+            // getppid; getuid, getgid, geteuid, getegid; getgroups
+            110 | 102 | 104 | 107 | 108 | 115 => Ok(0),
+            // setuid, setgid, setpgid, set_robust_list
+            105 | 106 | 109 | 273 => Ok(0),
+            63 => self.names(a[0]),
+            72 => self.control(a),
+            76 => {
+                let id = self.find(HERE, a[0], true)?;
+                files::resize(&mut self.tree, id, a[1]).map(|()| 0)
+            }
+            77 => self.files.resize(&mut self.tree, a[0], a[1]).map(|()| 0),
+            79 => {
+                let path = self.tree.path(self.files.current) + "\0";
+                if path.len() as u64 > a[1] {
+                    return Err(Errno::RANGE);
+                }
+                self.put(a[0], path.as_bytes())?;
+                Ok(path.len() as u64)
+            }
+            80 | 81 => {
+                let id = match number {
+                    80 => self.find(HERE, a[0], true)?,
+                    _ => self.files.node(a[0]).map_err(|_| Errno::NOTDIR)?,
+                };
+                self.tree.entries(id)?;
+                self.files.current = id;
+                Ok(0)
+            }
+            82 => self.rename((HERE, a[0]), (HERE, a[1]), 0),
+            264 => self.rename((a[0], a[1]), (a[2], a[3]), 0),
+            316 => self.rename((a[0], a[1]), (a[2], a[3]), a[4]),
+            83 => self.make(HERE, a[0], None, a[1]),
+            258 => self.make(a[0], a[1], None, a[2]),
+            84 => self.unlink(HERE, a[0], true),
+            87 => self.unlink(HERE, a[0], false),
+            263 => self.unlink(a[0], a[1], a[2] & 0x200 != 0),
+            86 => self.link((HERE, a[0]), (HERE, a[1]), 0),
+            265 => self.link((a[0], a[1]), (a[2], a[3]), a[4]),
+            88 | 266 => {
+                let target = self.memory.text(a[0])?;
+                let (from, path) = if number == 88 {
+                    (HERE, a[1])
+                } else {
+                    (a[1], a[2])
+                };
+                self.make(from, path, Some(Kind::Link(target)), 0)
+            }
+            89 => self.read_link(HERE, a[0], a[1], a[2]),
+            267 => self.read_link(a[0], a[1], a[2], a[3]),
+            // chmod, fchmod, fchmodat
+            90 | 91 | 268 => {
+                let (id, mode) = match number {
+                    90 => (self.find(HERE, a[0], true)?, a[1]),
+                    91 => (self.files.node(a[0])?, a[1]),
+                    _ => (self.find(a[0], a[1], true)?, a[2]),
+                };
+                self.tree.node_mut(id).mode = mode as u32 & 0o7777;
+                Ok(0)
+            }
+            // chown, fchown, lchown, fchownat
+            92 | 94 => {
+                let id = self.find(HERE, a[0], number == 92)?;
+                self.change_owner(id, a[1], a[2])
+            }
+            93 => {
+                let id = self.files.node(a[0])?;
+                self.change_owner(id, a[1], a[2])
+            }
+            260 => {
+                let id = self.find(a[0], a[1], a[4] & 0x100 == 0)?;
+                self.change_owner(id, a[2], a[3])
+            }
+            95 => {
+                let old = std::mem::replace(&mut self.files.mask, a[0] as u32 & 0o777);
+                Ok(u64::from(old))
+            }
+            96 => {
+                let (seconds, nanoseconds) = now();
+                if a[0] == 0 {
+                    return Ok(0);
+                }
+                let time = Structure::default().time((seconds, nanoseconds / 1000));
+                self.put(a[0], &time.0)
+            }
+            201 => {
+                let seconds = now().0.cast_unsigned();
+                if a[0] != 0 {
+                    self.put(a[0], &seconds.to_le_bytes())?;
+                }
+                Ok(seconds)
+            }
+            228 => self.put(a[1], &Structure::default().time(clock_time(a[0])?).0),
+            97 => self.limits(a[0], a[1]),
+            302 => self.limits(a[1], a[3]),
+            217 => {
+                let out = self.files.list(&self.tree, a[0], a[2] as usize)?;
+                self.put(a[1], &out)?;
+                Ok(out.len() as u64)
+            }
+            // utimensat
+            280 => {
+                let id = if a[1] == 0 {
+                    self.files.node(a[0])?
+                } else {
+                    self.find(a[0], a[1], a[3] & 0x100 == 0)?
+                };
+                self.tree.node_mut(id).changed = self.time_to_set(a[2])?.unwrap_or_else(now);
+                Ok(0)
+            }
+            318 => {
+                random(self.memory.write(a[0], a[1])?)?;
+                Ok(a[1])
+            }
+            _ => Err(Errno::NOSYS),
+        }
+    }
+
+    /// The second time of the two at `address`: when the file changed. `None` for now.
+    fn time_to_set(&self, address: u64) -> Result<Option<(i64, u32)>, Errno> {
+        if address == 0 {
+            return Ok(None);
+        }
+        let seconds = self.memory.number(address + 16)?.cast_signed();
+        let nanoseconds = self.memory.number(address + 24)?;
+        Ok((nanoseconds < 1_000_000_000).then_some((seconds, nanoseconds as u32)))
+    }
+}

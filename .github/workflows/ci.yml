@@ -23,5 +23,12 @@ jobs:
         run: cargo fmt --all --check
       - name: Lints
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Alpine Linux, to test the Linux engine
+        shell: bash
+        run: |
+          file=alpine-minirootfs-3.22.0-x86_64.tar.gz
+          curl -sSfLO "https://dl-cdn.alpinelinux.org/alpine/v3.22/releases/x86_64/$file"
+          echo "18879884e35b0718f017a50ff85b5e6568279e97233fc42822229585feb2fa4d *$file" | sha256sum -c
+          echo "SILOBOX_ALPINE=$(cygpath -w "$PWD/$file")" >> "$GITHUB_ENV"
       - name: Tests
         run: cargo test --workspace --locked

@@ -1,0 +1,275 @@
+//! Changes the code of a program so that its system calls come to silobox.
+//!
+//! A `syscall` has two bytes and a jump needs five, so the instructions around it move with it
+//! to a detour near the code, which ends by jumping back. Where not even that is possible the
+//! `syscall` becomes an `int3`, a hundred times slower, that also leads to a detour.
+
+use std::collections::HashMap;
+use std::sync::{Mutex, PoisonError};
+
+use iced_x86::{
+    BlockEncoder, BlockEncoderOptions, Code, Decoder, DecoderOptions, FlowControl, Instruction,
+    InstructionBlock, OpKind, Register,
+};
+
+use crate::thread;
+
+const JUMP: usize = 5;
+/// The most a detour can take: a few instructions, larger when they move, and the way out.
+const DETOUR: usize = 160;
+
+/// Where each `int3` leads.
+static TRAPS: Mutex<Option<HashMap<u64, u64>>> = Mutex::new(None);
+
+/// The detour for the `int3` at `address`, if it is one of ours.
+pub fn trap(address: u64) -> Option<u64> {
+    let traps = TRAPS.lock().unwrap_or_else(PoisonError::into_inner);
+    traps.as_ref()?.get(&address).copied()
+}
+
+/// A system call and what moves with it.
+struct Site {
+    /// Moved to before the call.
+    before: Vec<Instruction>,
+    call: Instruction,
+    /// Moved to after it.
+    after: Vec<Instruction>,
+}
+
+impl Site {
+    fn start(&self) -> u64 {
+        self.before.first().unwrap_or(&self.call).ip()
+    }
+
+    fn end(&self) -> u64 {
+        self.after.last().unwrap_or(&self.call).next_ip()
+    }
+}
+
+/// What has to change in a piece of code.
+pub struct Plan {
+    base: u64,
+    sites: Vec<Site>,
+    /// Loads of the thread pointer, which are changed in their place.
+    pointers: Vec<u64>,
+}
+
+/// Finds what has to change in `code`, which is at `base`. Nothing if it can run as it is.
+pub fn plan(code: &[u8], base: u64) -> Option<Plan> {
+    // Reading a whole program is slow, and much of what is mapped to run has nothing to change.
+    let suspicious = |w: &[u8]| w[0] == 0x0f && w[1] == 0x05 || w[0] == 0x64;
+    if !code.windows(2).any(suspicious) {
+        return None;
+    }
+    let mut targets = Vec::new();
+    let mut calls = Vec::new();
+    let mut pointers = Vec::new();
+    let mut list: Vec<Instruction> = Vec::with_capacity(code.len() / 4);
+    for instruction in Decoder::with_ip(64, code, base, DecoderOptions::NONE) {
+        if instruction.op0_kind() == OpKind::NearBranch64 {
+            targets.push(instruction.near_branch64());
+        }
+        if instruction.code() == Code::Syscall {
+            calls.push(list.len());
+        } else if loads_pointer(&instruction) {
+            pointers.push(instruction.ip());
+        }
+        list.push(instruction);
+    }
+    if calls.is_empty() && pointers.is_empty() {
+        return None;
+    }
+    targets.sort_unstable();
+    let is_target = |i: &Instruction| targets.binary_search(&i.ip()).is_ok();
+    // The start of the code is where others may enter it.
+    let mut taken = base;
+    let sites = calls
+        .into_iter()
+        .map(|at| {
+            let site = surround(&list, at, taken, &is_target);
+            taken = site.end();
+            site
+        })
+        .collect();
+    Some(Plan {
+        base,
+        sites,
+        pointers,
+    })
+}
+
+/// `mov REGISTER, fs:0`, how programs get the address of what belongs to their thread. The
+/// system interface says that the first word there is that same address.
+fn loads_pointer(i: &Instruction) -> bool {
+    i.code() == Code::Mov_r64_rm64
+        && i.segment_prefix() == Register::FS
+        && i.op1_kind() == OpKind::Memory
+        && i.memory_base() == Register::None
+        && i.memory_index() == Register::None
+        && i.memory_displacement64() == 0
+        && i.len() == 9
+}
+
+/// Whether the instruction does the same somewhere else and lets the next one run.
+fn can_move(i: &Instruction) -> bool {
+    !i.is_invalid()
+        && i.flow_control() == FlowControl::Next
+        && i.code() != Code::Syscall
+        && !loads_pointer(i)
+}
+
+/// Takes instructions around the call until a jump fits. No jump may lead to the middle.
+fn surround(
+    list: &[Instruction],
+    at: usize,
+    taken: u64,
+    is_target: &impl Fn(&Instruction) -> bool,
+) -> Site {
+    let call = list[at];
+    let (mut first, mut last) = (at, at);
+    let size = |first: usize, last: usize| (list[last].next_ip() - list[first].ip()) as usize;
+    // Before it there is usually the number of the call: five bytes, and enough.
+    while size(first, last) < JUMP && first > 0 && !is_target(&list[first]) {
+        let previous = &list[first - 1];
+        if !can_move(previous) || previous.ip() < taken {
+            break;
+        }
+        first -= 1;
+    }
+    while size(first, last) < JUMP {
+        match list.get(last + 1) {
+            Some(next) if can_move(next) && !is_target(next) => last += 1,
+            _ => break,
+        }
+    }
+    if size(first, last) < JUMP {
+        (first, last) = (at, at);
+    }
+    Site {
+        before: list[first..at].to_vec(),
+        call,
+        after: list[at + 1..=last].to_vec(),
+    }
+}
+
+/// The same instructions, to run from `address`.
+fn moved(list: &[Instruction], address: u64) -> Option<Vec<u8>> {
+    if list.is_empty() {
+        return Some(Vec::new());
+    }
+    let block = InstructionBlock::new(list, address);
+    let options = BlockEncoderOptions::DONT_FIX_BRANCHES;
+    Some(BlockEncoder::encode(64, block, options).ok()?.code_buffer)
+}
+
+impl Plan {
+    /// Room to give to the detours.
+    pub fn room(&self) -> usize {
+        self.sites.len().max(1) * DETOUR
+    }
+
+    /// Changes `code`, and returns the detours, to be put at `detours`. `None` if they are out
+    /// of reach.
+    pub fn apply(&self, code: &mut [u8], detours: u64) -> Option<Vec<u8>> {
+        let mut out = Vec::with_capacity(self.room());
+        for site in &self.sites {
+            let start = detours + out.len() as u64;
+            out.extend(moved(&site.before, start)?);
+            thread::write_call(&mut out);
+            let after = detours + out.len() as u64;
+            out.extend(moved(&site.after, after)?);
+            let here = detours + out.len() as u64;
+            out.push(0xe9);
+            out.extend(distance(here + 5, site.end())?);
+
+            let offset = (site.start() - self.base) as usize;
+            let size = (site.end() - site.start()) as usize;
+            let place = &mut code[offset..offset + size];
+            if size >= JUMP {
+                place.fill(0x90);
+                place[0] = 0xe9;
+                place[1..JUMP].copy_from_slice(&distance(site.start() + 5, start)?);
+            } else {
+                place.fill(0x90);
+                place[0] = 0xcc;
+                let mut traps = TRAPS.lock().unwrap_or_else(PoisonError::into_inner);
+                traps.get_or_insert_default().insert(site.start(), start);
+            }
+        }
+        for &pointer in &self.pointers {
+            let offset = (pointer - self.base) as usize;
+            // From fs:0 to gs:SLOT. The register does not change.
+            code[offset] = 0x65;
+            code[offset + 5..offset + 9].copy_from_slice(&thread::pointer_slot().to_le_bytes());
+        }
+        Some(out)
+    }
+}
+
+fn distance(from: u64, to: u64) -> Option<[u8; 4]> {
+    let distance = i32::try_from(to.wrapping_sub(from).cast_signed()).ok()?;
+    Some(distance.to_le_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BASE: u64 = 0x1000;
+
+    fn site(code: &[u8]) -> (u64, u64) {
+        let plan = plan(code, BASE).unwrap();
+        (plan.sites[0].start() - BASE, plan.sites[0].end() - BASE)
+    }
+
+    #[test]
+    fn the_number_of_the_call_moves_with_it() {
+        // nop; mov eax, 39; syscall; ret
+        assert_eq!(site(&[0x90, 0xb8, 39, 0, 0, 0, 0x0f, 5, 0xc3]), (1, 8));
+    }
+
+    #[test]
+    fn a_call_that_is_jumped_to_takes_what_follows() {
+        // jmp +5; mov eax, 39; syscall; cmp rax, -4095; ret
+        let code = [
+            0xeb, 5, 0xb8, 39, 0, 0, 0, 0x0f, 5, 0x48, 0x3d, 1, 0xf0, 0xff, 0xff, 0xc3,
+        ];
+        assert_eq!(site(&code), (7, 15));
+    }
+
+    #[test]
+    fn without_room_it_is_a_trap() {
+        // syscall; ret
+        let mut code = [0x0f, 5, 0xc3];
+        let plan = plan(&code, BASE).unwrap();
+        plan.apply(&mut code, 0x2000).unwrap();
+        assert_eq!(code, [0xcc, 0x90, 0xc3]);
+        assert_eq!(trap(BASE), Some(0x2000));
+    }
+
+    #[test]
+    fn what_looks_like_a_call_inside_another_instruction_stays() {
+        // mov eax, 0x050f; ret
+        assert!(plan(&[0xb8, 0x0f, 5, 0, 0, 0xc3], BASE).is_none());
+    }
+
+    #[test]
+    fn addresses_relative_to_the_code_are_corrected() {
+        // lea rsi, [rip+0x10]; syscall; ret
+        let mut code = [0x48, 0x8d, 0x35, 0x10, 0, 0, 0, 0x0f, 5, 0xc3];
+        let plan = plan(&code, BASE).unwrap();
+        let out = plan.apply(&mut code, 0x5000).unwrap();
+        let moved = Decoder::with_ip(64, &out, 0x5000, DecoderOptions::NONE).decode();
+        assert_eq!(moved.memory_displacement64(), BASE + 7 + 0x10);
+    }
+
+    #[test]
+    fn the_thread_pointer_comes_from_the_other_segment() {
+        // mov rax, fs:0
+        let mut code = [0x64, 0x48, 0x8b, 4, 0x25, 0, 0, 0, 0];
+        plan(&code, BASE).unwrap().apply(&mut code, 0x5000).unwrap();
+        let new = Decoder::with_ip(64, &code, BASE, DecoderOptions::NONE).decode();
+        assert_eq!(new.segment_prefix(), Register::GS);
+        assert_eq!(new.op0_register(), Register::RAX);
+    }
+}
