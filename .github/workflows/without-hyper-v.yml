@@ -1,0 +1,98 @@
+# Proves that silobox does not need Hyper-V: installs an evaluation Windows Server without it, in a
+# virtual machine that cannot have a hypervisor of its own, and runs containers there. The virtual
+# machine is only a way to get such a Windows; it takes long, so it is started by hand.
+name: Without Hyper-V
+
+on:
+  workflow_dispatch:
+
+env:
+  IMAGE: nanoserver:ltsc2025
+  DISK: https://go.microsoft.com/fwlink/?linkid=2345826&clcid=0x409&culture=en-us&country=us
+
+jobs:
+  run:
+    runs-on: windows-2025
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked
+      - name: Download the image and the disk
+        run: |
+          target\release\silobox.exe pull $env:IMAGE
+          Get-PSDrive -PSProvider FileSystem | Format-Table Name, Used, Free
+          curl.exe -sSfL --retry 3 -o "$env:RUNNER_TEMP\server.vhdx" $env:DISK
+      - name: Prepare the disk
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $password = [Guid]::NewGuid().ToString('N') + 'aA1!'
+          "::add-mask::$password"
+          "GUEST_PASSWORD=$password" >> $env:GITHUB_ENV
+          $disk = "$env:RUNNER_TEMP\server.vhdx"
+          $letters = Mount-VHD $disk -Passthru | Get-Disk | Get-Partition | Where-Object DriveLetter
+          $root = $letters | ForEach-Object { "$($_.DriveLetter):\" } | Where-Object { Test-Path "$_\Windows\System32" }
+          Enable-WindowsOptionalFeature -Path $root -FeatureName Containers -All | Out-Null
+          New-Item -ItemType Directory -Force "$root\Windows\Panther", "$root\silobox", "$root\ProgramData" | Out-Null
+          @"
+          <?xml version="1.0" encoding="utf-8"?>
+          <unattend xmlns="urn:schemas-microsoft-com:unattend">
+            <settings pass="oobeSystem">
+              <component name="Microsoft-Windows-Shell-Setup" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
+                <OOBE><HideEULAPage>true</HideEULAPage><SkipMachineOOBE>true</SkipMachineOOBE><SkipUserOOBE>true</SkipUserOOBE></OOBE>
+                <UserAccounts><AdministratorPassword><Value>$password</Value><PlainText>true</PlainText></AdministratorPassword></UserAccounts>
+              </component>
+              <component name="Microsoft-Windows-International-Core" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
+                <InputLocale>en-US</InputLocale><SystemLocale>en-US</SystemLocale><UILanguage>en-US</UILanguage><UserLocale>en-US</UserLocale>
+              </component>
+            </settings>
+          </unattend>
+          "@ | Set-Content "$root\Windows\Panther\unattend.xml"
+          Copy-Item target\release\silobox.exe "$root\silobox"
+          Dismount-VHD $disk
+      - name: Start it
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-VM -Name guest -Generation 2 -MemoryStartupBytes 6GB -VHDPath "$env:RUNNER_TEMP\server.vhdx" | Out-Null
+          Set-VMProcessor guest -Count 4 -ExposeVirtualizationExtensions $false
+          Start-VM guest
+          $who = [pscredential]::new('Administrator', (ConvertTo-SecureString $env:GUEST_PASSWORD -AsPlainText -Force))
+          $limit = (Get-Date).AddMinutes(25)
+          while (-not (Invoke-Command -VMName guest -Credential $who { 'ready' } -ErrorAction SilentlyContinue)) {
+            if ((Get-Date) -gt $limit) { Get-VM guest | Format-List *; throw 'it does not answer' }
+            Start-Sleep 10
+          }
+      - name: Containers without Hyper-V
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $who = [pscredential]::new('Administrator', (ConvertTo-SecureString $env:GUEST_PASSWORD -AsPlainText -Force))
+          $guest = New-PSSession -VMName guest -Credential $who
+          # What was downloaded outside, because the guest has no network.
+          Invoke-Command $guest { C:\silobox\silobox.exe images }
+          foreach ($folder in 'blobs', 'images') {
+            Copy-Item "$env:ProgramData\silobox\$folder\*" "C:\ProgramData\silobox\$folder" -ToSession $guest -Recurse -Force
+          }
+          Invoke-Command $guest -ArgumentList $env:IMAGE {
+            param($image)
+            $sb = 'C:\silobox\silobox.exe'
+            Get-WindowsOptionalFeature -Online | Where-Object FeatureName -match 'Hyper|VirtualMachine|Subsystem-Linux|^Containers$' | ForEach-Object { "$($_.FeatureName): $($_.State)" }
+            $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
+            "virtualization in the processor: $($cpu.VirtualizationFirmwareEnabled)"
+            Get-Service vmms, vmcompute, hns -ErrorAction Ignore | ForEach-Object { "$($_.Name): $($_.Status)" }
+            if ((Get-WindowsOptionalFeature -Online -FeatureName Microsoft-Hyper-V).State -eq 'Enabled') { throw 'it has Hyper-V' }
+            & $sb doctor
+            function Check($what, $ok) { if ($ok) { "PASS $what" } else { throw "FAIL $what" } }
+            $text = & $sb run --network none $image cmd /c 'echo hello& ver'; $text; Check 'run' ("$text" -match 'hello')
+            $text = & $sb run $image cmd /c ipconfig; $text; Check 'run with network' ("$text" -match 'IPv4')
+            & $sb run -d --name one $image cmd /c 'echo log line& ping -t 127.0.0.1 >nul'
+            $text = & $sb exec one cmd /c 'echo inside'; Check 'exec' ("$text" -match 'inside')
+            & $sb stop one; Check 'stop' ($LASTEXITCODE -eq 0); & $sb rm one
+            New-Item -ItemType Directory C:\context | Out-Null
+            "FROM $image`nUSER ContainerAdministrator`nRUN echo made> C:\made.txt`nCMD type C:\made.txt" | Set-Content C:\context\Dockerfile
+            & $sb build -t test C:\context
+            $text = & $sb run --network none test; Check 'build' ("$text" -match 'made')
+          }

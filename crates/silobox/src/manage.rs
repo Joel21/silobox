@@ -77,7 +77,8 @@ impl Home {
                 continue;
             }
             let attended = is_attended(&self.container(&record.id));
-            if !attended && !(all && record.keep) {
+            // One that is being deleted is as good as gone.
+            if record.is_leaving() || !attended && !(all && record.keep) {
                 continue;
             }
             if quiet {
