@@ -52,6 +52,10 @@ Containers reach the network through the computer's own connection, on a NAT net
 Server run as `ContainerUser`, who cannot open folders that belong only to you: choose another user
 with `-u ContainerAdministrator`, or allow it on the folder.
 
+`--gpus all` shares the graphics cards, using the driver already installed on the computer; the image
+does not need one. CUDA has been tried in Server Core with two NVIDIA cards. It does not work in Nano
+Server.
+
 The first run downloads the image (194 MB). The container is deleted when its command ends, in the
 background unless it publishes ports, and `run` returns the command's exit code. An image that is
 already here is used as it is; `pull` looks for a newer one. With `SILOBOX_TIMINGS` set, `run` prints
@@ -65,6 +69,7 @@ how many milliseconds each step takes. Everything is kept in `%ProgramData%\silo
 - [x] Images with several layers
 - [x] NAT network and published ports
 - [x] Shared folders
+- [x] Graphics cards, with CUDA
 - [ ] `ps`, `exec`, `logs`, `rm`
 - [ ] Volumes, published ports, CPU and memory limits
 - [ ] GPU and network interface access

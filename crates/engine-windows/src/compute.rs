@@ -48,6 +48,8 @@ const TIMEOUTS: [i32; 4] = [
     0x8007_0102_u32 as i32, // WAIT_TIMEOUT, the one seen in practice
     0x8007_05B4_u32 as i32, // ERROR_TIMEOUT
 ];
+/// `GUID_DISPLAY_DEVICE_ARRIVAL`: every graphics card of the host, shared with it.
+const GPU_CLASS: &str = "5b45201d-f2f2-4f3b-85bb-30ff1f953599";
 /// The longest a start or a stop may take before it counts as stuck.
 const TIMEOUT_MS: u32 = 4 * 60 * 1000;
 
@@ -107,6 +109,7 @@ impl System {
         scratch: &Scratch,
         connection: Option<&Connection>,
         folders: &[Folder],
+        gpus: bool,
     ) -> Result<Self, Error> {
         let configuration = configuration(
             host_name,
@@ -116,6 +119,7 @@ impl System {
                 .map(|(id, path)| json!({"Id": id, "Path": path})),
             connection.map(Connection::namespace),
             folders,
+            gpus,
         );
         let mut handle: Handle = null_mut();
         let operation = Operation::new()?;
@@ -239,6 +243,7 @@ fn configuration(
     layers: impl Iterator<Item = serde_json::Value>,
     namespace: Option<String>,
     folders: &[Folder],
+    gpus: bool,
 ) -> String {
     let mut document = json!({
         "SchemaVersion": {"Major": 2, "Minor": 1},
@@ -261,6 +266,12 @@ fn configuration(
     }
     if !folders.is_empty() {
         document["Container"]["MappedDirectories"] = json!(folders);
+    }
+    if gpus {
+        document["Container"]["AssignedDevices"] = json!([{
+            "Type": "ClassGuid",
+            "InterfaceClassGuid": GPU_CLASS,
+        }]);
     }
     document.to_string()
 }
@@ -371,25 +382,27 @@ mod tests {
     #[test]
     fn the_volume_always_ends_in_one_backslash() {
         for volume in [r"\\?\Volume{x}", r"\\?\Volume{x}\"] {
-            let text = configuration("h", volume, std::iter::empty(), None, &[]);
+            let text = configuration("h", volume, std::iter::empty(), None, &[], false);
             let json: serde_json::Value = serde_json::from_str(&text).unwrap();
             assert_eq!(json["Container"]["Storage"]["Path"], r"\\?\Volume{x}\");
         }
     }
 
     #[test]
-    fn folders_are_mapped() {
+    fn folders_and_cards_are_passed_on() {
         let folder = Folder {
             host_path: r"D:\data".into(),
             container_path: r"C:\data".into(),
             read_only: true,
         };
-        let text = configuration("h", "v", std::iter::empty(), None, &[folder]);
+        let text = configuration("h", "v", std::iter::empty(), None, &[folder], true);
         let json: serde_json::Value = serde_json::from_str(&text).unwrap();
         let mapped = &json["Container"]["MappedDirectories"][0];
         assert_eq!(mapped["HostPath"], r"D:\data");
         assert_eq!(mapped["ContainerPath"], r"C:\data");
         assert_eq!(mapped["ReadOnly"], true);
+        let devices = &json["Container"]["AssignedDevices"];
+        assert_eq!(devices[0]["InterfaceClassGuid"], GPU_CLASS);
     }
 
     #[test]

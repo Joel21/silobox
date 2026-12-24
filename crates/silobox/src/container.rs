@@ -33,6 +33,8 @@ pub struct RunOptions {
     pub ports: Vec<Port>,
     /// Folders of the host to share with it.
     pub folders: Vec<Folder>,
+    /// Share the graphics cards with it.
+    pub gpus: bool,
     /// User to run as, instead of the image's.
     pub user: Option<String>,
 }
@@ -44,6 +46,7 @@ impl Default for RunOptions {
             network: true,
             ports: Vec::new(),
             folders: Vec::new(),
+            gpus: false,
             user: None,
         }
     }
@@ -214,6 +217,7 @@ impl Home {
             &scratch,
             connection.as_ref(),
             &options.folders,
+            options.gpus,
         )?;
         thread::scope(|scope| {
             let attached = connection.as_ref().map(|c| scope.spawn(|| c.attach()));

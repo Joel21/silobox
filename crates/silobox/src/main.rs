@@ -28,6 +28,7 @@ Commands:
                                     ContainerAdministrator
              -v FOLDER:PATH         Share a folder with the container, which sees
                                     it at PATH; add :ro to make it read-only
+             --gpus all             Share the graphics cards with the container
              --network nat|none     Connect it through this computer (default),
                                     or not at all
   pull IMAGE
@@ -108,6 +109,10 @@ fn parse_run(args: &[String]) -> Result<(RunOptions, &str, &[String]), String> {
             "-p" => options.ports.push(parse_port(value()?)?),
             "-u" => options.user = Some(value()?.into()),
             "-v" => options.folders.push(parse_folder(value()?)?),
+            "--gpus" => match value()? {
+                "all" => options.gpus = true,
+                other => return Err(format!("--gpus only takes all, not {other}")),
+            },
             "--network" => {
                 options.network = match value()? {
                     "nat" => true,
@@ -244,6 +249,7 @@ mod tests {
             "-p 1:70000 image",
             "-p 1:1/x image",
             "--network lan image",
+            "--gpus 1 image",
             "--network none -p 1:1 image",
         ] {
             assert!(parse_run(&args(bad)).is_err(), "{bad}");
