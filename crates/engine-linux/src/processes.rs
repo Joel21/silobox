@@ -63,9 +63,33 @@ pub fn split(process: &mut Process) -> (&mut Thread, &mut Signals, &mut Memory) 
     }
 }
 
+/// Changes the blocked signals while a call waits, if `address` says which.
+pub fn suspend_signals(address: u64) -> Result<bool, Errno> {
+    if address == 0 {
+        return Ok(false);
+    }
+    kernel(|k| {
+        me(k, |p| {
+            let new = p.memory.number(address)?;
+            split(p).0.mask.suspend(new);
+            Ok(true)
+        })
+    })
+}
+
+/// Undoes [`suspend_signals`].
+pub fn resume_signals() {
+    kernel(|k| me(k, |p| split(p).0.mask.resume()));
+}
+
 /// Says what this thread waits for.
 fn set_waits(kernel: &mut Kernel, keys: Vec<Key>) {
     me(kernel, |p| split(p).0.waits = keys);
+}
+
+/// The number of this thread.
+pub fn thread() -> u32 {
+    THREAD.get()
 }
 
 /// The event that wakes this thread.
@@ -153,6 +177,7 @@ pub fn wait(
     mut f: impl FnMut(&mut Kernel) -> Answer,
 ) -> Answer {
     loop {
+        let mut again = None;
         let answer = kernel(|k| {
             let answer = f(k);
             let (wakes, signals) = me(k, |p| {
@@ -161,6 +186,7 @@ pub fn wait(
                 if answer != Err(Errno::WAIT) || signals {
                     thread.waits.clear();
                 }
+                again = thread.until.take();
                 (std::mem::take(&mut p.files.wakes), signals)
             });
             if !wakes.is_empty() {
@@ -179,7 +205,7 @@ pub fn wait(
             kernel(|k| set_waits(k, Vec::new()));
             return late;
         }
-        pause(until);
+        pause([until, again].into_iter().flatten().min());
     }
 }
 
@@ -1039,7 +1065,8 @@ pub fn broken_pipe() {
     kernel(|k| {
         me(k, |p| {
             let (thread, signals, _) = split(p);
-            signals.raise(Some(&mut thread.mask), PIPE);
+            let blocked = !Signals::takes(&thread.mask, PIPE);
+            signals.raise(Some(&mut thread.mask), PIPE, blocked);
         });
     });
     LOOK.set(true);

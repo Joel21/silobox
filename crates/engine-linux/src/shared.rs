@@ -10,8 +10,11 @@ use std::ffi::c_void;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{
+    HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
+};
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+use windows_sys::Win32::System::IO::{CreateIoCompletionPort, PostQueuedCompletionStatus};
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, FILE_MAP_ALL_ACCESS, MEM_COMMIT, MapViewOfFileEx, PAGE_READWRITE,
     SEC_RESERVE, VirtualAlloc,
@@ -37,6 +40,8 @@ struct Shared {
     lock: AtomicU32,
     /// The values of the handles are the same in all the processes, which inherit them.
     lock_event: HANDLE,
+    /// Where the supervisor waits for its connections.
+    port: HANDLE,
     events: [HANDLE; EVENTS],
     /// Where memory never used starts, and the part of it that Windows has given.
     next: usize,
@@ -230,6 +235,18 @@ pub fn kernel<T>(f: impl FnOnce(&mut Kernel) -> T) -> T {
     result
 }
 
+/// Where the supervisor waits for its connections.
+pub fn port() -> HANDLE {
+    // SAFETY: it does not change after `create`.
+    unsafe { (&raw const (*shared()).port).read() }
+}
+
+/// Makes the supervisor look at its connections.
+pub fn post() {
+    // SAFETY: the handle is never closed.
+    unsafe { PostQueuedCompletionStatus(port(), 0, 0, null()) };
+}
+
 /// An event, for a thread to stop waiting.
 pub fn event(slot: usize) -> HANDLE {
     // SAFETY: they do not change after `create`.
@@ -297,6 +314,16 @@ pub fn create() -> Result<HANDLE, String> {
         *event = make()?;
     }
     let lock_event = make()?;
+    // SAFETY: takes no other handles, and this one is only made to be inherited.
+    let port = unsafe {
+        let port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, null_mut(), 0, 1);
+        if port.is_null()
+            || SetHandleInformation(port, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) == 0
+        {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        port
+    };
     // SAFETY: nobody else has the memory yet.
     unsafe {
         if VirtualAlloc(BASE as *const c_void, STEP, MEM_COMMIT, PAGE_READWRITE).is_null() {
@@ -305,6 +332,7 @@ pub fn create() -> Result<HANDLE, String> {
         shared().write(Shared {
             lock: AtomicU32::new(0),
             lock_event,
+            port,
             events,
             next: BASE + size_of::<Shared>(),
             given: BASE + STEP,

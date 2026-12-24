@@ -35,6 +35,8 @@ pub enum Kind {
     Link(String),
     /// A device.
     Device(Device),
+    /// The name of a socket.
+    Socket,
 }
 
 /// Something that has a name in the tree.
@@ -74,6 +76,7 @@ impl Node {
             Kind::Directory(..) => 0o040_000,
             Kind::Link(_) => 0o120_000,
             Kind::Device(_) => 0o020_000,
+            Kind::Socket => 0o140_000,
         }
     }
 }
@@ -187,6 +190,17 @@ impl Tree {
                 .map_err(bad)?;
         }
         Ok(())
+    }
+
+    /// Puts a file in a directory of the root, which is made if needed.
+    pub fn put_file(&mut self, directory: &str, name: &str, bytes: &[u8]) -> Result<(), String> {
+        let id = match self.child(ROOT, directory) {
+            Ok(id) => Ok(id),
+            Err(_) => self.add(ROOT, directory, Node::new(self.directory(ROOT), 0o755)),
+        };
+        id.and_then(|id| self.add(id, name, Node::new(Kind::File(bytes.to_vec()), 0o644)))
+            .map(drop)
+            .map_err(|e| format!("/{directory}/{name} cannot be made: {e:?}"))
     }
 
     /// An empty directory, to add to `parent`.

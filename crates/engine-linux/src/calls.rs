@@ -8,11 +8,15 @@ use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORY
 
 use crate::errno::Errno;
 use crate::files::{self, CLOSE_ON_EXEC, Files, READ_WRITE, What, random};
-use crate::kernel::End;
+use crate::kernel::{End, Kernel, Key};
 use crate::memory::{Memory, PAGE, Rights};
+use crate::net::Net;
+use crate::pipe::common;
+use crate::poll::{List, Timer};
 use crate::processes::{self, me};
 use crate::rewrite::Codes;
 use crate::shared::kernel;
+use crate::signals::{Mask, Signals};
 use crate::thread::Block;
 use crate::tree::{Id, Kind, Node, Tree, now};
 use crate::{Answer, signals};
@@ -69,6 +73,7 @@ pub unsafe extern "C" fn serve(block: *mut Block) {
         // After `execve` there is a new program, which finds nothing there.
         block.registers.rax = match answer {
             Ok(value) => value,
+            Err(Errno::PIPE_QUIET) => i64::from(-Errno::PIPE.0).cast_unsigned(),
             Err(error) => i64::from(-error.0).cast_unsigned(),
         };
         if processes::has_signals() {
@@ -119,24 +124,62 @@ fn answer(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
                     let time = Duration::from_millis(u64::from(a[2] as u32));
                     (Some(Instant::now() + time), Ok(0))
                 }
+                232 | 281 if a[3] as i32 >= 0 => {
+                    let time = Duration::from_millis(u64::from(a[3] as u32));
+                    (Some(Instant::now() + time), Ok(0))
+                }
                 271 if a[2] != 0 => (Some(Instant::now() + time_at(a[2])?), Ok(0)),
+                441 if a[3] != 0 => (Some(Instant::now() + time_at(a[3])?), Ok(0)),
+                270 if a[4] != 0 => (Some(Instant::now() + time_at(a[4])?), Ok(0)),
+                23 if a[4] != 0 => {
+                    let (seconds, rest) = pair_at(a[4])?;
+                    let time = Duration::from_secs(seconds.min(1 << 32))
+                        + Duration::from_micros(rest.min(1 << 32));
+                    (Some(Instant::now() + time), Ok(0))
+                }
                 _ => (None, Ok(0)),
             };
-            let answer = processes::wait(until, late, |k| {
+            let mask = match number {
+                271 => a[3],
+                281 | 441 => a[4],
+                270 if a[5] != 0 => pair_at(a[5])?.0,
+                _ => 0,
+            };
+            let suspended = processes::suspend_signals(mask)?;
+            let call = |k: &mut Kernel, keep: bool| {
                 let Some(process) = k.processes.get_mut(&processes::current()) else {
                     return Err(Errno::SRCH);
                 };
-                let answer = Call {
+                let Some(thread) = process.threads.get_mut(&processes::thread()) else {
+                    return Err(Errno::SRCH);
+                };
+                process.files.waits.signals = process.signals.pending(&thread.mask);
+                let mut call = Call {
                     memory: &mut process.memory,
                     files: &mut process.files,
                     tree: &mut k.tree,
+                    net: &mut k.net,
                     codes: &mut k.codes,
-                }
-                .serve(number, a);
+                    signals: &mut process.signals,
+                    mask: &mut thread.mask,
+                };
+                let answer = if keep {
+                    call.serve(number, a)
+                } else {
+                    call.select(a[0], [a[1], a[2], a[3]], false)
+                };
                 let waits = std::mem::take(&mut process.files.waits);
-                processes::split(process).0.waits = waits;
+                (thread.waits, thread.until) = (waits.keys, waits.until);
                 answer
-            });
+            };
+            let mut answer = processes::wait(until, late, |k| call(k, true));
+            if answer == Ok(0) && matches!(number, 23 | 270) {
+                // Too late: the lists have to say that nothing is ready.
+                answer = kernel(|k| call(k, false));
+            }
+            if suspended && answer != Err(Errno::INTR) {
+                processes::resume_signals();
+            }
             if answer == Err(Errno::OUTSIDE) {
                 return outside(number, a);
             }
@@ -280,18 +323,21 @@ pub fn physical_memory() -> (u64, u64) {
 
 /// Writes a structure of numbers of several sizes.
 #[derive(Default)]
-struct Structure(Vec<u8>);
+pub struct Structure(pub Vec<u8>);
 
 impl Structure {
-    fn u16(mut self, value: u16) -> Self {
+    /// Adds a number.
+    pub fn u16(mut self, value: u16) -> Self {
         self.0.extend(value.to_le_bytes());
         self
     }
-    fn u32(mut self, value: u32) -> Self {
+    /// Adds a number.
+    pub fn u32(mut self, value: u32) -> Self {
         self.0.extend(value.to_le_bytes());
         self
     }
-    fn u64(mut self, value: u64) -> Self {
+    /// Adds a number.
+    pub fn u64(mut self, value: u64) -> Self {
         self.0.extend(value.to_le_bytes());
         self
     }
@@ -336,7 +382,7 @@ impl Facts {
                 Kind::File(contents) => contents.len() as u64,
                 Kind::Link(target) => target.len() as u64,
                 Kind::Directory(..) => PAGE,
-                Kind::Device(_) => 0,
+                Kind::Device(_) | Kind::Socket => 0,
             },
             changed: node.changed,
         }
@@ -403,11 +449,18 @@ impl Facts {
 }
 
 /// What most calls need of the state of the container.
-struct Call<'a> {
-    memory: &'a mut Memory,
-    files: &'a mut Files,
-    tree: &'a mut Tree,
+pub struct Call<'a> {
+    /// Memory of the program.
+    pub memory: &'a mut Memory,
+    /// What it has open.
+    pub files: &'a mut Files,
+    /// The files of the container.
+    pub tree: &'a mut Tree,
+    /// Its network.
+    pub net: &'a mut Net,
     codes: &'a mut Codes,
+    signals: &'a mut Signals,
+    mask: &'a mut Mask,
 }
 
 impl Call<'_> {
@@ -438,6 +491,10 @@ impl Call<'_> {
             }
             return Ok(match self.files.what(descriptor)? {
                 What::Node(id) => Facts::of(self.tree, id),
+                What::Socket(_) => Facts {
+                    mode: 0o140_777,
+                    ..Facts::standard()
+                },
                 _ => Facts::standard(),
             });
         }
@@ -558,12 +615,63 @@ impl Call<'_> {
         Ok(done)
     }
 
+    /// `ioctl`.
+    fn device_control(&mut self, a: [u64; 6]) -> Answer {
+        let what = self.files.what(a[0])?;
+        match a[1] as u32 {
+            // FIONBIO
+            0x5421 => {
+                let value = self.memory.read(a[2], 4)?.iter().any(|&b| b != 0);
+                let flags = self.files.flags(a[0])? & !files::NO_WAIT;
+                let new = if value { files::NO_WAIT } else { 0 };
+                self.files.set_flags(a[0], flags | new).map(|()| 0)
+            }
+            // FIONREAD
+            0x541b => {
+                let size = match what {
+                    What::Reader(pipe) => pipe.borrow().next_size(),
+                    What::Socket(socket) => socket.borrow().next_size(),
+                    _ => return Err(Errno::NOTTY),
+                };
+                self.put(a[2], &(size as u32).to_le_bytes())
+            }
+            // FIOCLEX, FIONCLEX
+            0x5451 => self.files.set_close_on_exec(a[0], true).map(|()| 0),
+            0x5450 => self.files.set_close_on_exec(a[0], false).map(|()| 0),
+            _ => Err(Errno::NOTTY),
+        }
+    }
+
+    /// Reads the signals that have come, from `signalfd`.
+    fn read_signals(&mut self, wanted: u64, descriptor: u64, to: u64, size: u64) -> Answer {
+        if size < 128 {
+            return Err(Errno::INVAL);
+        }
+        let Some(signal) = self.signals.take(self.mask, wanted) else {
+            if self.files.flags(descriptor)? & files::NO_WAIT != 0 {
+                return Err(Errno::AGAIN);
+            }
+            self.files.waits.keys.push(Key::Signal);
+            return Err(Errno::WAIT);
+        };
+        self.put(to, &Structure::default().u32(signal).zeros(128).0)?;
+        Ok(128)
+    }
+
     fn read(&mut self, descriptor: u64, to: u64, size: u64, at: Option<u64>) -> Answer {
+        match self.files.what(descriptor)? {
+            What::Socket(_) if at.is_none() => return self.read_socket(descriptor, to, size),
+            What::Signals(wanted) => return self.read_signals(wanted, descriptor, to, size),
+            _ => {}
+        }
         let buffer = self.memory.write(to, size)?;
         self.files.read(self.tree, descriptor, buffer, at)
     }
 
     fn write(&mut self, descriptor: u64, from: u64, size: u64, at: Option<u64>) -> Answer {
+        if at.is_none() && matches!(self.files.what(descriptor)?, What::Socket(_)) {
+            return self.write_socket(descriptor, from, size);
+        }
         let bytes = self.memory.read(from, size)?;
         self.files.write(self.tree, descriptor, bytes, at)
     }
@@ -605,47 +713,6 @@ impl Call<'_> {
         }
         let contents = contents.get(offset as usize..).unwrap_or_default();
         self.memory.map_with(at, size, rights, contents, self.codes)
-    }
-
-    /// `poll`. Files are always ready, and so is, for now, what silobox was started with: reading
-    /// from it waits.
-    fn poll(&mut self, list: u64, count: u64) -> Answer {
-        const READ: u16 = 1;
-        const WRITE: u16 = 4;
-        const ERROR: u16 = 8;
-        const CLOSED: u16 = 0x10;
-        const NOT_OPEN: u16 = 0x20;
-        if count > files::MOST as u64 {
-            return Err(Errno::INVAL);
-        }
-        let mut ready = 0;
-        for i in 0..count {
-            let entry = self.memory.number(list + i * 8)?;
-            let descriptor = entry as u32;
-            let wanted = (entry >> 32) as u16;
-            let mut found = 0;
-            if descriptor.cast_signed() >= 0 {
-                match self.files.ready(u64::from(descriptor)) {
-                    Ok((read, write, closed, key)) => {
-                        found |= if read { wanted & READ } else { 0 };
-                        found |= if write { wanted & WRITE } else { 0 };
-                        if closed {
-                            let writes = self.files.flags(u64::from(descriptor))? & 3 != 0;
-                            found |= if writes { ERROR } else { CLOSED };
-                        }
-                        self.files.waits.extend(key);
-                    }
-                    Err(_) => found = NOT_OPEN,
-                }
-            }
-            ready += u64::from(found != 0);
-            self.memory.put(list + i * 8 + 6, &found.to_le_bytes())?;
-        }
-        if ready == 0 {
-            return Err(Errno::WAIT);
-        }
-        self.files.waits.clear();
-        Ok(ready)
     }
 
     fn control(&mut self, a: [u64; 6]) -> Answer {
@@ -725,6 +792,42 @@ impl Call<'_> {
                 .facts(a[0], a[1], a[2])
                 .and_then(|f| self.put(a[4], &f.statx())),
             7 | 271 => self.poll(a[0], a[1]),
+            23 | 270 => self.select(a[0], [a[1], a[2], a[3]], true),
+            213 | 291 => {
+                let flags = if number == 213 { 0 } else { a[0] as u32 };
+                self.special(What::List(common(List::default())), flags)
+            }
+            233 => self.change_list(a[0], a[1], a[2], a[3]),
+            232 | 281 | 441 => self.wait_list(a[0], a[1], a[2]),
+            284 => self.counter(a[0], 0),
+            290 => self.counter(a[0], a[1] as u32),
+            283 => self.special(What::Timer(common(Timer::default())), a[1] as u32),
+            286 => {
+                // The clocks of a timer count from the same as the ones of the system.
+                let now = if a[1] & 1 != 0 {
+                    let (seconds, nanoseconds) = clock_time(1)?;
+                    Some(Duration::new(seconds.cast_unsigned(), nanoseconds))
+                } else {
+                    None
+                };
+                self.set_timer(a[0], a[2], a[3], now)
+            }
+            287 => self.get_timer(a[0], a[1]),
+            282 | 289 => {
+                let wanted = self.memory.number(a[1])?;
+                if a[0] as i32 != -1 {
+                    let open = self.files.open_file(a[0])?;
+                    open.borrow_mut().what = What::Signals(wanted);
+                    return Ok(a[0]);
+                }
+                let flags = if number == 282 { 0 } else { a[3] as u32 };
+                self.special(What::Signals(wanted), flags)
+            }
+            // inotify_init, inotify_add_watch, inotify_rm_watch
+            253 => self.special(What::Never, 0),
+            294 => self.special(What::Never, a[0] as u32),
+            254 => Ok(1),
+            255 => Ok(0),
             8 => self.files.seek(self.tree, a[0], a[1].cast_signed(), a[2]),
             9 => self.map(a),
             10 => {
@@ -772,7 +875,7 @@ impl Call<'_> {
             203 | 142 | 144 | 149..=152 | 141 | 325 => Ok(0),
             // sched_getparam, sched_getscheduler, getpriority, sched_get_priority_max, _min
             143 => self.put(a[1], &[0; 4]),
-            145 | 146 | 147 => Ok(0),
+            145..=147 => Ok(0),
             140 => Ok(20),
             309 => {
                 for address in [a[0], a[1]] {
@@ -805,7 +908,7 @@ impl Call<'_> {
                 self.put(a[0], &ends)
             }
             // ioctl: there is no terminal yet.
-            16 => self.files.what(a[0]).and(Err(Errno::NOTTY)),
+            16 => self.device_control(a),
             17 => self.read(a[0], a[1], a[2], Some(a[3])),
             18 => self.write(a[0], a[1], a[2], Some(a[3])),
             19 => self.vector(a[1], a[2], |p, at, size| p.read(a[0], at, size, None)),
@@ -935,7 +1038,7 @@ impl Call<'_> {
                 random(self.memory.write(a[0], a[1])?)?;
                 Ok(a[1])
             }
-            _ => Err(Errno::NOSYS),
+            _ => self.net(number, a).unwrap_or(Err(Errno::NOSYS)),
         }
     }
 

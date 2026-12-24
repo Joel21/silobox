@@ -3,8 +3,10 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
+use crate::bridge;
 use crate::files::Files;
 use crate::memory::Memory;
+use crate::net::Net;
 use crate::rewrite::Codes;
 use crate::shared::{self, SLOTS};
 use crate::signals::{CHILD, Mask, Signals};
@@ -25,6 +27,8 @@ pub enum Key {
     Child(u32),
     /// A process of Windows with nothing to do.
     Worker,
+    /// Something for the thread that talks to the outside: a connection, or 0.
+    Bridge(u32),
     /// A signal, even a blocked one.
     Signal,
     /// The program of this process, which started with `vfork`, to be another one or to end.
@@ -74,6 +78,8 @@ pub struct Thread {
     pub block: u64,
     /// What it waits for.
     pub waits: Vec<Key>,
+    /// When it has to look again, whatever happens.
+    pub until: Option<Instant>,
     /// What it does with signals.
     pub mask: Mask,
     /// Address to clear when it ends.
@@ -120,6 +126,8 @@ pub struct Slot {
 pub struct Kernel {
     /// The files.
     pub tree: Tree,
+    /// The network.
+    pub net: Net,
     /// The processes.
     pub processes: BTreeMap<u32, Process>,
     /// Code already made ready to run.
@@ -142,7 +150,12 @@ pub struct Kernel {
 
 impl Kernel {
     /// Wakes the processes that wait for any of these.
-    pub fn wake(&self, keys: &[Key]) {
+    pub fn wake(&mut self, keys: &[Key]) {
+        for key in keys {
+            if let Key::Bridge(id) = key {
+                bridge::kick(&mut self.net, *id);
+            }
+        }
         for process in self.processes.values() {
             for thread in process.threads.values() {
                 if thread.waits.iter().any(|k| keys.contains(k)) {
@@ -180,6 +193,12 @@ impl Kernel {
                 .max_by_key(|(_, t)| !t.waits.is_empty())
                 .map(|(&n, _)| n)
         });
+        let blocked = match thread {
+            Some(n) => threads
+                .get(&n)
+                .is_some_and(|t| !Signals::takes(&t.mask, signal)),
+            None => target.is_none(),
+        };
         for thread in threads.values() {
             if thread.waits.contains(&Key::Signal) {
                 shared::wake(thread.event);
@@ -188,7 +207,7 @@ impl Kernel {
         let mask = thread
             .and_then(|n| threads.get_mut(&n))
             .map(|t| &mut t.mask);
-        signals.raise(mask, signal);
+        signals.raise(mask, signal, blocked);
         if let Some(number_of_thread) = target
             && let Some(thread) = threads.get(&number_of_thread)
             && signals.any(&thread.mask)

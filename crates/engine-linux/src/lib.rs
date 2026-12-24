@@ -7,6 +7,7 @@
 //! Making a process in Windows is slow, so there are always some waiting: a `fork` copies its
 //! memory to one of them. When a program ends, its process waits for another.
 
+mod bridge;
 mod calls;
 mod elf;
 mod errno;
@@ -14,6 +15,9 @@ mod files;
 mod futex;
 mod kernel;
 mod memory;
+mod net;
+mod pipe;
+mod poll;
 mod processes;
 mod rewrite;
 mod shared;
@@ -22,10 +26,12 @@ mod thread;
 mod tree;
 
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::HANDLE;
+use windows_sys::Win32::NetworkManagement::IpHelper::{FIXED_INFO_W2KSP1, GetNetworkParams};
 use windows_sys::Win32::System::Threading::{GetCurrentProcessId, INFINITE, WaitForSingleObject};
 
 pub use tree::Tree;
@@ -53,6 +59,53 @@ pub struct Program {
     pub arguments: Vec<String>,
     /// `NAME=value` pairs.
     pub environment: Vec<String>,
+    /// Addresses of this computer, and the ports of the container where they lead.
+    pub ports: Vec<(SocketAddr, u16)>,
+}
+
+/// Puts the files that say how to use the network and who the container is.
+pub fn add_host_files(tree: &mut Tree, name: &str) -> Result<(), String> {
+    let mut servers = String::new();
+    for server in name_servers() {
+        servers += &format!("nameserver {server}\n");
+    }
+    let hosts = format!(
+        "127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n{}\t{name}\n",
+        net::OWN
+    );
+    for (file, contents) in [
+        ("resolv.conf", servers),
+        ("hosts", hosts),
+        ("hostname", format!("{name}\n")),
+    ] {
+        tree.put_file("etc", file, contents.as_bytes())?;
+    }
+    Ok(())
+}
+
+/// The servers of names that this computer uses.
+fn name_servers() -> Vec<String> {
+    let mut size = 0;
+    // SAFETY: the first call only tells the size, and the second has it. The list is inside.
+    unsafe {
+        GetNetworkParams(std::ptr::null_mut(), &mut size);
+        let mut buffer = vec![0_u64; (size as usize).div_ceil(8).max(1)];
+        let info = buffer.as_mut_ptr().cast::<FIXED_INFO_W2KSP1>();
+        if GetNetworkParams(info, &mut size) != 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut next = &raw const (*info).DnsServerList;
+        while let Some(server) = next.as_ref() {
+            let text = server.IpAddress.String.iter().take_while(|&&c| c != 0);
+            let text: String = text.map(|&c| c as u8 as char).collect();
+            if !text.is_empty() {
+                out.push(text);
+            }
+            next = server.Next;
+        }
+        out
+    }
 }
 
 /// The processes of Windows of a container.
@@ -136,6 +189,10 @@ pub fn run(
         section,
         children: (0..SLOTS).map(|_| None).collect(),
     };
+    std::thread::spawn(bridge::run);
+    for &(at, port) in &program.ports {
+        bridge::publish(at, port).map_err(|e| format!("cannot listen at {at}: {e}"))?;
+    }
     // The first process takes the first that is ready.
     let mut started = false;
     loop {

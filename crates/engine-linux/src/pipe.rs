@@ -1,0 +1,228 @@
+//! What goes from one process to another: pipes, and each way of a connection.
+
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::net::SocketAddr;
+use std::rc::Rc;
+
+use crate::errno::Errno;
+use crate::files::Descriptor;
+use crate::kernel::Key;
+
+/// With this much in it, whoever writes waits.
+pub const SIZE: usize = 64 << 10;
+/// The same for connections, which on Linux have more room.
+pub const LARGE: usize = 256 << 10;
+
+/// Something that several open files have.
+pub type Common<T> = Rc<RefCell<T>>;
+
+/// Puts something where several open files can have it.
+pub fn common<T>(value: T) -> Common<T> {
+    Rc::new(RefCell::new(value))
+}
+
+/// What tells something from the others, to wait for it.
+pub fn key<T>(of: &Common<T>) -> Key {
+    Key::Pipe(Rc::as_ptr(of).cast::<()>() as usize)
+}
+
+/// Address of a socket.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum Address {
+    /// It has none.
+    #[default]
+    None,
+    /// In a network.
+    Net(SocketAddr),
+    /// A path, or a name that starts with 0.
+    Unix(Vec<u8>),
+}
+
+/// Bytes that go in one way. Or packets, that are not to be joined.
+#[derive(Debug)]
+pub struct Pipe {
+    data: VecDeque<u8>,
+    limit: usize,
+    /// Size and sender of each packet, if it is of packets.
+    packets: Option<VecDeque<(usize, Address)>>,
+    /// Descriptors that go with the data, and before which byte.
+    rights: VecDeque<(u64, Vec<Descriptor>)>,
+    /// All that has come out.
+    taken: u64,
+    /// Who can read.
+    pub readers: usize,
+    /// Who can write.
+    pub writers: usize,
+    /// Goes up each time that something happens.
+    pub changes: u64,
+    /// The connection to the outside whose data this has.
+    pub bridge: Option<u32>,
+}
+
+/// What has come out of a pipe.
+#[derive(Debug, Default)]
+pub struct Taken {
+    /// How much.
+    pub size: usize,
+    /// How much there was, if it was a packet.
+    pub whole: usize,
+    /// Who sent the packet.
+    pub from: Address,
+    /// Descriptors that came with it.
+    pub rights: Vec<Descriptor>,
+    /// Whether somebody may be waiting for room.
+    pub was_full: bool,
+}
+
+impl Pipe {
+    /// One with a reader and a writer.
+    pub fn new(limit: usize, of_packets: bool) -> Self {
+        Self {
+            data: VecDeque::new(),
+            limit,
+            packets: of_packets.then(VecDeque::new),
+            rights: VecDeque::new(),
+            taken: 0,
+            readers: 1,
+            writers: 1,
+            changes: 0,
+            bridge: None,
+        }
+    }
+
+    /// Whether there is something to read, even if it is only the end.
+    pub fn can_read(&self) -> bool {
+        self.size() > 0 || self.writers == 0
+    }
+
+    /// Whether writing would not wait, even if it only fails.
+    pub fn can_write(&self) -> bool {
+        self.data.len() < self.limit || self.readers == 0
+    }
+
+    /// How much there is to read: bytes or packets.
+    pub fn size(&self) -> usize {
+        match &self.packets {
+            Some(packets) => packets.len(),
+            None => self.data.len(),
+        }
+    }
+
+    /// Bytes to read at once.
+    pub fn next_size(&self) -> usize {
+        match &self.packets {
+            Some(packets) => packets.front().map_or(0, |p| p.0),
+            None => self.data.len(),
+        }
+    }
+
+    /// Takes data. At the end, nothing. `peek` leaves it there too.
+    pub fn take(&mut self, buffer: &mut [u8], peek: bool) -> Result<Taken, Errno> {
+        if self.size() == 0 {
+            return if self.writers == 0 {
+                Ok(Taken::default())
+            } else {
+                Err(Errno::WAIT)
+            };
+        }
+        let mut out = Taken {
+            was_full: self.data.len() >= self.limit,
+            ..Taken::default()
+        };
+        let mut available = self.data.len();
+        if let Some(packets) = &mut self.packets
+            && let Some((size, from)) = packets.front_mut()
+        {
+            available = *size;
+            out.whole = available;
+            out.from = if peek {
+                from.clone()
+            } else {
+                std::mem::take(from)
+            };
+        } else if let Some((next, _)) = self.rights.get(1) {
+            // Not past the next descriptors.
+            available = available.min((next - self.taken) as usize);
+        }
+        out.size = available.min(buffer.len());
+        let (first, second) = self.data.as_slices();
+        let cut = out.size.min(first.len());
+        buffer[..cut].copy_from_slice(&first[..cut]);
+        buffer[cut..out.size].copy_from_slice(&second[..out.size - cut]);
+        if peek {
+            return Ok(out);
+        }
+        if self.rights.front().is_some_and(|(at, _)| *at <= self.taken) {
+            out.rights = self.rights.pop_front().map(|r| r.1).unwrap_or_default();
+        }
+        let gone = if self.packets.is_some() {
+            available
+        } else {
+            out.size
+        };
+        self.data.drain(..gone);
+        self.taken += gone as u64;
+        if let Some(packets) = &mut self.packets {
+            packets.pop_front();
+        }
+        if out.was_full {
+            self.changes += 1;
+        }
+        Ok(out)
+    }
+
+    /// Puts data. All of it, even if it is more than the limit: a part would surprise programs.
+    pub fn give(
+        &mut self,
+        bytes: &[u8],
+        from: Address,
+        rights: Vec<Descriptor>,
+    ) -> Result<(), Errno> {
+        if self.readers == 0 {
+            return Err(Errno::PIPE);
+        }
+        if !self.can_write() {
+            return Err(Errno::WAIT);
+        }
+        if !rights.is_empty() {
+            let at = self.taken + self.data.len() as u64;
+            self.rights.push_back((at, rights));
+        }
+        self.data.extend(bytes);
+        if let Some(packets) = &mut self.packets {
+            packets.push_back((bytes.len(), from));
+        }
+        self.changes += 1;
+        Ok(())
+    }
+
+    /// Takes the descriptors that nobody is going to read.
+    pub fn abandoned(&mut self) -> Vec<Descriptor> {
+        if self.readers > 0 {
+            return Vec::new();
+        }
+        self.rights.drain(..).flat_map(|r| r.1).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packets_are_not_joined() {
+        let mut pipe = Pipe::new(100, true);
+        for text in ["one", "three"] {
+            pipe.give(text.as_bytes(), Address::None, Vec::new())
+                .unwrap();
+        }
+        let mut buffer = [0; 4];
+        assert_eq!(pipe.take(&mut buffer, false).unwrap().size, 3);
+        let second = pipe.take(&mut buffer, false).unwrap();
+        assert_eq!((second.size, second.whole), (4, 5));
+        assert_eq!(pipe.take(&mut buffer, false).unwrap_err(), Errno::WAIT);
+        pipe.writers = 0;
+        assert_eq!(pipe.take(&mut buffer, false).unwrap().size, 0);
+    }
+}

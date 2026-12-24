@@ -233,8 +233,9 @@ impl Signals {
     }
 
     /// Leaves a signal for a thread, or for any of the process.
-    pub fn raise(&mut self, thread: Option<&mut Mask>, signal: u32) {
-        if !self.is_ignored(signal) {
+    /// `blocked` tells that no thread takes it now: then it stays even if it would be ignored.
+    pub fn raise(&mut self, thread: Option<&mut Mask>, signal: u32, blocked: bool) {
+        if blocked || !self.is_ignored(signal) {
             match thread {
                 Some(mask) => mask.pending |= bit(signal),
                 None => self.pending |= bit(signal),
@@ -277,6 +278,11 @@ impl Signals {
             };
         }
         Next::Nothing
+    }
+
+    /// The signals that have come for a thread, also the blocked ones: a bit for each.
+    pub fn pending(&self, mask: &Mask) -> u64 {
+        self.pending | mask.pending
     }
 
     /// Takes one of `wanted` that has come, for `rt_sigtimedwait`.
@@ -459,8 +465,8 @@ mod tests {
             blocked: bit(15),
             ..Mask::default()
         };
-        signals.raise(None, 15);
-        signals.raise(Some(&mut mask), CHILD);
+        signals.raise(None, 15, false);
+        signals.raise(Some(&mut mask), CHILD, false);
         assert!(!signals.any(&mask));
         assert_eq!(signals.next(&mut mask), Next::Nothing);
         mask.blocked = 0;
@@ -472,7 +478,7 @@ mod tests {
     fn a_signal_for_a_thread_is_not_for_the_others() {
         let mut signals = Signals::default();
         let (mut one, mut other) = (Mask::default(), Mask::default());
-        signals.raise(Some(&mut one), 15);
+        signals.raise(Some(&mut one), 15, false);
         assert_eq!(signals.next(&mut other), Next::Nothing);
         assert_eq!(signals.next(&mut one), Next::End(15));
     }

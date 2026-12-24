@@ -1,0 +1,509 @@
+//! The connections of a container with the outside.
+//!
+//! Only the supervisor has sockets of Windows. A thread of it moves the data between them and
+//! the [pipes](crate::pipe) of the sockets of the container.
+
+use std::collections::HashMap;
+use std::net::{SocketAddr, TcpListener};
+use std::os::windows::io::{AsRawSocket, IntoRawSocket};
+use std::ptr::{null, null_mut};
+
+use windows_sys::Win32::Foundation::{GetLastError, HANDLE};
+use windows_sys::Win32::Networking::WinSock::*;
+use windows_sys::Win32::System::IO::{
+    CreateIoCompletionPort, GetQueuedCompletionStatus, OVERLAPPED,
+};
+
+use crate::errno::Errno;
+use crate::kernel::Key;
+use crate::net::{Net, Outside, Work};
+use crate::pipe::{Address, LARGE, key};
+use crate::shared::{self, kernel};
+
+const BUFFER: usize = 128 << 10;
+
+/// Something that Windows does meanwhile. The first field is the one it knows it by.
+#[repr(C)]
+struct Operation {
+    state: OVERLAPPED,
+    going: bool,
+    buffer: Vec<u8>,
+}
+
+impl Operation {
+    fn new() -> Self {
+        Self {
+            state: OVERLAPPED::default(),
+            going: false,
+            buffer: Vec::new(),
+        }
+    }
+
+    fn part(&mut self) -> WSABUF {
+        WSABUF {
+            len: self.buffer.len() as u32,
+            buf: self.buffer.as_mut_ptr(),
+        }
+    }
+}
+
+struct Connection {
+    socket: SOCKET,
+    packets: bool,
+    six: bool,
+    connecting: bool,
+    receiving: Operation,
+    sending: Operation,
+    /// Of the packet that is coming.
+    from: SOCKADDR_STORAGE,
+    from_size: i32,
+    /// Nothing else comes, and nothing else goes.
+    ended: bool,
+    shut: bool,
+    closed: bool,
+}
+
+fn store(address: SocketAddr, six: bool) -> (SOCKADDR_STORAGE, i32) {
+    let mut out = SOCKADDR_STORAGE::default();
+    let place = &raw mut out;
+    let ip = address.ip().to_canonical();
+    // SAFETY: the structure has room for both, which only have numbers.
+    unsafe {
+        match ip {
+            std::net::IpAddr::V4(ip) if !six => {
+                let a = &mut *place.cast::<SOCKADDR_IN>();
+                a.sin_family = AF_INET;
+                a.sin_port = address.port().to_be();
+                a.sin_addr.S_un.S_addr = u32::from_ne_bytes(ip.octets());
+                (out, size_of::<SOCKADDR_IN>() as i32)
+            }
+            _ => {
+                let ip = match ip {
+                    std::net::IpAddr::V4(ip) => ip.to_ipv6_mapped(),
+                    std::net::IpAddr::V6(ip) => ip,
+                };
+                let a = &mut *place.cast::<SOCKADDR_IN6>();
+                a.sin6_family = AF_INET6;
+                a.sin6_port = address.port().to_be();
+                a.sin6_addr.u.Byte = ip.octets();
+                (out, size_of::<SOCKADDR_IN6>() as i32)
+            }
+        }
+    }
+}
+
+fn load(address: &SOCKADDR_STORAGE) -> SocketAddr {
+    let place = &raw const *address;
+    // SAFETY: the family tells which of them it is.
+    unsafe {
+        if address.ss_family == AF_INET6 {
+            let a = place.cast::<SOCKADDR_IN6>().read();
+            let ip = std::net::Ipv6Addr::from(a.sin6_addr.u.Byte);
+            SocketAddr::new(ip.into(), u16::from_be(a.sin6_port))
+        } else {
+            let a = place.cast::<SOCKADDR_IN>().read();
+            let ip = std::net::Ipv4Addr::from(a.sin_addr.S_un.S_addr.to_ne_bytes());
+            SocketAddr::new(ip.into(), u16::from_be(a.sin_port))
+        }
+    }
+}
+
+/// What Linux calls a mistake of Windows.
+fn error(number: u32) -> Errno {
+    match number as i32 {
+        // The same, as the completion port and as the sockets tell them.
+        1225 | WSAECONNREFUSED => Errno::CONNREFUSED,
+        121 | 1460 | WSAETIMEDOUT => Errno::TIMEDOUT,
+        1231 | WSAENETUNREACH => Errno::NETUNREACH,
+        1232 | WSAEHOSTUNREACH => Errno::HOSTUNREACH,
+        _ => Errno::CONNRESET,
+    }
+}
+
+/// Starts connecting. Only a function that has to be asked for does it without waiting.
+unsafe fn connect(c: &mut Connection, to: SocketAddr) -> Result<(), u32> {
+    // SAFETY: the structures are right, and the connection stays in its place until it is done.
+    unsafe {
+        let mut function: LPFN_CONNECTEX = None;
+        let (mut id, mut size) = (WSAID_CONNECTEX, 0);
+        let failed = WSAIoctl(
+            c.socket,
+            SIO_GET_EXTENSION_FUNCTION_POINTER,
+            (&raw mut id).cast(),
+            size_of_val(&id) as u32,
+            (&raw mut function).cast(),
+            size_of_val(&function) as u32,
+            &mut size,
+            null_mut(),
+            None,
+        );
+        let any = if c.six { "[::]:0" } else { "0.0.0.0:0" };
+        let any: SocketAddr = any.parse().map_err(|_| 0_u32)?;
+        let (from, from_size) = store(any, c.six);
+        let (to, to_size) = store(to, c.six);
+        let Some(function) = function.filter(|_| failed == 0) else {
+            return Err(WSAGetLastError() as u32);
+        };
+        if bind(c.socket, (&raw const from).cast(), from_size) != 0 {
+            return Err(WSAGetLastError() as u32);
+        }
+        let state = &raw mut c.sending.state;
+        let to = (&raw const to).cast();
+        if function(c.socket, to, to_size, null(), 0, null_mut(), state) == 0
+            && WSAGetLastError() != WSA_IO_PENDING
+        {
+            return Err(WSAGetLastError() as u32);
+        }
+        c.connecting = true;
+        c.sending.going = true;
+        Ok(())
+    }
+}
+
+/// Runs for as long as the supervisor.
+pub fn run() {
+    let port = shared::port();
+    let mut all: HashMap<u32, Box<Connection>> = HashMap::new();
+    let mut data = WSADATA::default();
+    // SAFETY: the structure is right.
+    unsafe { WSAStartup(0x202, &mut data) };
+    loop {
+        let (mut size, mut id, mut state) = (0, 0, null_mut());
+        // SAFETY: all of them are there to be written.
+        let ok = unsafe {
+            GetQueuedCompletionStatus(port, &mut size, &mut id, &mut state, u32::MAX) != 0
+        };
+        // SAFETY: takes no arguments.
+        let failure = if ok { 0 } else { unsafe { GetLastError() } };
+        if state.is_null() {
+            let (work, kicks) = kernel(|k| {
+                (
+                    std::mem::take(&mut k.net.work),
+                    std::mem::take(&mut k.net.kicks),
+                )
+            });
+            for (id, work) in &work {
+                start(&mut all, *id, work, port);
+            }
+            for &id in &kicks {
+                advance(&mut all, id);
+            }
+            continue;
+        }
+        let id = id as u32;
+        if let Some(c) = all.get_mut(&id) {
+            done(c, id, state, size as usize, failure);
+        }
+        advance(&mut all, id);
+    }
+}
+
+fn start(all: &mut HashMap<u32, Box<Connection>>, id: u32, work: &Work, port: HANDLE) {
+    let (packets, six) = match work {
+        Work::Connect(to) => (false, to.ip().to_canonical().is_ipv6()),
+        Work::Packets(six) => (true, *six),
+        Work::Accepted(_) => (false, false),
+    };
+    // SAFETY: takes no pointers but an empty one.
+    let socket = unsafe {
+        match work {
+            Work::Accepted(socket) => *socket as SOCKET,
+            _ => WSASocketW(
+                i32::from(if six { AF_INET6 } else { AF_INET }),
+                if packets { SOCK_DGRAM } else { SOCK_STREAM },
+                0,
+                null(),
+                0,
+                WSA_FLAG_OVERLAPPED,
+            ),
+        }
+    };
+    let mut c = Box::new(Connection {
+        socket,
+        packets,
+        six,
+        connecting: false,
+        receiving: Operation::new(),
+        sending: Operation::new(),
+        from: SOCKADDR_STORAGE::default(),
+        from_size: 0,
+        ended: false,
+        shut: false,
+        closed: false,
+    });
+    // SAFETY: the socket is ours, and the options are numbers.
+    let failure = unsafe {
+        CreateIoCompletionPort(socket as HANDLE, port, id as usize, 0);
+        let yes = 1_i32;
+        if !packets {
+            // The container already joins what is small, or does not want to.
+            let yes = (&raw const yes).cast();
+            setsockopt(socket, IPPROTO_TCP, TCP_NODELAY, yes, 4);
+        }
+        match work {
+            Work::Connect(to) => connect(&mut c, *to).err(),
+            Work::Packets(_) => {
+                let any = if six { "[::]:0" } else { "0.0.0.0:0" };
+                any.parse().ok().and_then(|any| {
+                    let (address, size) = store(any, six);
+                    let failed = bind(socket, (&raw const address).cast(), size) != 0;
+                    failed.then(|| WSAGetLastError() as u32)
+                })
+            }
+            Work::Accepted(_) => None,
+        }
+    };
+    if let Some(number) = failure {
+        connected(id, Err(error(number)));
+        c.closed = true;
+        // SAFETY: only this had it.
+        unsafe { closesocket(socket) };
+        kernel(|k| {
+            // Here, and not outside of the lock: what it has is shared.
+            k.net.outside.remove(&id);
+        });
+        return;
+    }
+    all.insert(id, c);
+    advance(all, id);
+}
+
+/// Tells the container how a connection went.
+fn connected(id: u32, how: Result<SocketAddr, Errno>) {
+    kernel(|k| {
+        let Some(outside) = k.net.outside.get(&id) else {
+            return;
+        };
+        if let Some(socket) = outside.socket.upgrade() {
+            socket.borrow_mut().connected(how);
+            let key = key(&socket);
+            k.wake(&[key]);
+        }
+    });
+}
+
+/// Does something with a connection, and wakes those who wait for it.
+fn with<T>(id: u32, f: impl FnOnce(&Outside) -> (T, bool)) -> Option<T> {
+    kernel(|k| {
+        let outside = k.net.outside.get(&id)?;
+        let (result, wakes) = f(outside);
+        if wakes {
+            let mut keys = vec![key(&outside.input), key(&outside.output)];
+            keys.extend(outside.socket.upgrade().map(|s| key(&s)));
+            k.wake(&keys);
+        }
+        Some(result)
+    })
+}
+
+/// Something that was going on has finished.
+fn done(c: &mut Connection, id: u32, state: *mut OVERLAPPED, size: usize, failure: u32) {
+    if std::ptr::eq(state, &raw const c.sending.state) {
+        c.sending.going = false;
+        if c.connecting {
+            c.connecting = false;
+            if failure != 0 {
+                connected(id, Err(error(failure)));
+                (c.ended, c.shut) = (true, true);
+                return;
+            }
+            // SAFETY: the option has no value.
+            unsafe { setsockopt(c.socket, SOL_SOCKET, SO_UPDATE_CONNECT_CONTEXT, null(), 0) };
+            connected(id, Ok(SocketAddr::from(([0; 4], 0))));
+        } else if failure != 0 && !c.packets {
+            broken(c, id);
+        }
+        return;
+    }
+    c.receiving.going = false;
+    if c.packets {
+        if failure == 0 {
+            let from = Address::Net(load(&c.from));
+            let bytes = &c.receiving.buffer[..size];
+            with(id, |o| {
+                let from = o.seen_from(from.clone());
+                let _ = o.input.borrow_mut().give(bytes, from, Vec::new());
+                ((), true)
+            });
+        }
+    } else if failure != 0 {
+        broken(c, id);
+    } else {
+        c.ended = size == 0;
+        let bytes = &c.receiving.buffer[..size];
+        with(id, |o| {
+            let mut input = o.input.borrow_mut();
+            if bytes.is_empty() {
+                input.writers = 0;
+                input.changes += 1;
+            } else {
+                let _ = input.give(bytes, Address::None, Vec::new());
+            }
+            ((), true)
+        });
+    }
+}
+
+fn broken(c: &mut Connection, id: u32) {
+    (c.ended, c.shut) = (true, true);
+    with(id, |o| {
+        o.input.borrow_mut().writers = 0;
+        o.output.borrow_mut().readers = 0;
+        if let Some(socket) = o.socket.upgrade() {
+            socket.borrow_mut().broken();
+        }
+        ((), true)
+    });
+}
+
+/// Starts what can be started, and closes what has nothing else to do.
+fn advance(all: &mut HashMap<u32, Box<Connection>>, id: u32) {
+    let Some(c) = all.get_mut(&id) else { return };
+    if c.connecting {
+        return;
+    }
+    // Whether anybody is still there.
+    let mut left = false;
+    if !c.sending.going && !c.shut {
+        send(c, id);
+    }
+    if !c.closed {
+        let (room, readers) = with(id, |o| {
+            let input = o.input.borrow();
+            ((input.can_write(), input.readers > 0), false)
+        })
+        .unwrap_or((false, false));
+        left = readers;
+        if room && readers && !c.receiving.going && !c.ended {
+            receive(c, id);
+        }
+    }
+    if !c.closed && c.shut && !c.sending.going && (c.ended || !left) {
+        c.closed = true;
+        // SAFETY: only this had it. What was going on finishes with an error.
+        unsafe { closesocket(c.socket) };
+    }
+    if c.closed && !c.sending.going && !c.receiving.going {
+        all.remove(&id);
+        kernel(|k| {
+            // Here, and not outside of the lock: what it has is shared.
+            k.net.outside.remove(&id);
+        });
+    }
+}
+
+fn send(c: &mut Connection, id: u32) {
+    let mut to = Address::None;
+    c.sending.buffer.resize(BUFFER, 0);
+    let buffer = &mut c.sending.buffer;
+    let taken = with(id, |o| {
+        let mut output = o.output.borrow_mut();
+        let size = output.next_size().min(BUFFER);
+        match output.take(&mut buffer[..size], false) {
+            Ok(taken) => (Some((taken.size, taken.from)), taken.was_full),
+            Err(_) => (None, false),
+        }
+    });
+    let size = match taken.flatten() {
+        // Nothing yet.
+        None => return,
+        Some((size, from)) => {
+            // The copy that the state of the container has cannot be kept.
+            to.clone_from(&from);
+            size
+        }
+    };
+    if size == 0 && to == Address::None {
+        c.shut = true;
+        // SAFETY: the socket is ours.
+        unsafe { shutdown(c.socket, SD_SEND) };
+        return;
+    }
+    c.sending.buffer.truncate(size);
+    c.sending.state = OVERLAPPED::default();
+    let part = c.sending.part();
+    let state = &raw mut c.sending.state;
+    // SAFETY: the connection stays in its place until this is done.
+    let failed = unsafe {
+        let result = if let Address::Net(to) = to {
+            let (to, length) = store(to, c.six);
+            let to = (&raw const to).cast();
+            WSASendTo(c.socket, &part, 1, null_mut(), 0, to, length, state, None)
+        } else {
+            WSASend(c.socket, &part, 1, null_mut(), 0, state, None)
+        };
+        result != 0 && WSAGetLastError() != WSA_IO_PENDING
+    };
+    c.sending.going = !failed;
+    if failed && !c.packets {
+        broken(c, id);
+    }
+}
+
+fn receive(c: &mut Connection, id: u32) {
+    c.receiving.buffer.resize(BUFFER.min(LARGE), 0);
+    c.receiving.state = OVERLAPPED::default();
+    c.from_size = size_of::<SOCKADDR_STORAGE>() as i32;
+    let part = c.receiving.part();
+    let state = &raw mut c.receiving.state;
+    let mut flags = 0;
+    // SAFETY: as in `send`.
+    let failed = unsafe {
+        let result = if c.packets {
+            let from = (&raw mut c.from).cast();
+            let size = &raw mut c.from_size;
+            WSARecvFrom(
+                c.socket,
+                &part,
+                1,
+                null_mut(),
+                &mut flags,
+                from,
+                size,
+                state,
+                None,
+            )
+        } else {
+            WSARecv(c.socket, &part, 1, null_mut(), &mut flags, state, None)
+        };
+        result != 0 && WSAGetLastError() != WSA_IO_PENDING
+    };
+    c.receiving.going = !failed;
+    if failed && !c.packets {
+        broken(c, id);
+    }
+}
+
+/// Takes the connections to an address of this computer to a port of the container.
+pub fn publish(at: SocketAddr, port: u16) -> std::io::Result<()> {
+    let listener = TcpListener::bind(at)?;
+    std::thread::spawn(move || {
+        for connection in listener.incoming().flatten() {
+            let Ok(from) = connection.peer_addr() else {
+                continue;
+            };
+            let handle = connection.as_raw_socket() as usize;
+            let taken = kernel(|k| {
+                let key = k.net.accept(port, from, handle)?;
+                k.wake(&[key, Key::Bridge(0)]);
+                Some(())
+            });
+            if taken.is_some() {
+                // The bridge has it from now on.
+                let _ = connection.into_raw_socket();
+            }
+        }
+    });
+    Ok(())
+}
+
+/// Makes the bridge look.
+pub fn kick(net: &mut Net, id: u32) {
+    let first = net.kicks.is_empty();
+    if id != 0 && !net.kicks.contains(&id) {
+        net.kicks.push(id);
+    }
+    if first || id == 0 {
+        shared::post();
+    }
+}

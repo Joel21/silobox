@@ -1,0 +1,1215 @@
+//! Sockets.
+//!
+//! What stays in the container goes through its shared memory. Only what goes out reaches the
+//! sockets of Windows, which the supervisor has: see [`crate::bridge`].
+
+use std::collections::{BTreeMap, VecDeque};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::rc::{Rc, Weak};
+
+use crate::Answer;
+use crate::calls::{Call, Structure};
+use crate::errno::Errno;
+use crate::files::{Descriptor, NO_WAIT, What};
+use crate::kernel::Key;
+use crate::pipe::{Address, Common, LARGE, Pipe, common, key};
+use crate::poll::{CLOSED, ERROR, IN, OUT, READ_CLOSED, Ready, Waits};
+use crate::tree::{Id, Kind, Node};
+
+const UNIX: u16 = 1;
+const INET: u16 = 2;
+const INET6: u16 = 10;
+const STREAM: u32 = 1;
+const PACKETS: u32 = 2;
+
+const PEEK: u64 = 2;
+const TRUNCATED: u32 = 0x20;
+const DO_NOT_WAIT: u64 = 0x40;
+const WAIT_ALL: u64 = 0x100;
+const NO_SIGNAL: u64 = 0x4000;
+const CLOSE_RIGHTS: u64 = 0x4000_0000;
+
+/// The address of the container in its network.
+pub const OWN: Ipv4Addr = Ipv4Addr::new(172, 30, 0, 2);
+
+#[derive(Debug)]
+enum State {
+    New,
+    /// Connections to accept, and how many there can be.
+    Listening(VecDeque<Common<Socket>>, usize),
+    Connecting,
+    Connected,
+}
+
+/// A socket.
+#[derive(Debug)]
+pub struct Socket {
+    family: u16,
+    kind: u32,
+    protocol: u32,
+    local: Address,
+    remote: Address,
+    state: State,
+    /// What comes, and what goes. Those that are not of streams always have the first.
+    input: Option<Common<Pipe>>,
+    output: Option<Common<Pipe>>,
+    read_shut: bool,
+    write_shut: bool,
+    error: Option<Errno>,
+    /// Whether `connect` still has to tell how it went.
+    told: bool,
+    changes: u64,
+    /// The process that made it.
+    process: u32,
+}
+
+/// What a name of a local socket is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Name {
+    /// Something in the tree.
+    Node(Id),
+    /// Only a name.
+    Text(Vec<u8>),
+}
+
+/// Something for the bridge to do.
+#[derive(Debug)]
+pub enum Work {
+    /// Connect to the outside.
+    Connect(SocketAddr),
+    /// Send and receive packets.
+    Packets(bool),
+    /// Go on with a connection that came from the outside.
+    Accepted(usize),
+}
+
+/// A connection with the outside, as the container sees it.
+#[derive(Debug)]
+pub struct Outside {
+    /// The socket, while the program has it.
+    pub socket: Weak<std::cell::RefCell<Socket>>,
+    /// What comes from the outside.
+    pub input: Common<Pipe>,
+    /// What goes to it.
+    pub output: Common<Pipe>,
+}
+
+impl Outside {
+    /// An address of the outside as the socket sees it.
+    pub fn seen_from(&self, address: Address) -> Address {
+        let six = self
+            .socket
+            .upgrade()
+            .is_some_and(|s| s.borrow().family == INET6);
+        match address {
+            Address::Net(a) => Address::Net(widen(a, six)),
+            other => other,
+        }
+    }
+}
+
+/// The network of a container.
+#[derive(Debug, Default)]
+pub struct Net {
+    /// The sockets with an address: whether they are of streams, and the address.
+    bound: Vec<(bool, SocketAddr, Weak<std::cell::RefCell<Socket>>)>,
+    names: Vec<(Name, Weak<std::cell::RefCell<Socket>>)>,
+    last_port: u16,
+    /// Connections with the outside.
+    pub outside: BTreeMap<u32, Outside>,
+    last: u32,
+    /// Work for the bridge.
+    pub work: Vec<(u32, Work)>,
+    /// Connections where something has changed.
+    pub kicks: Vec<u32>,
+    /// Names, without the first 0, are given in order.
+    last_name: u32,
+}
+
+fn is_inside(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(ip) => ip.is_loopback() || ip == OWN || ip.is_unspecified(),
+        IpAddr::V6(ip) => ip.is_loopback() || ip.is_unspecified(),
+    }
+}
+
+impl Net {
+    fn find(&self, stream: bool, to: SocketAddr) -> Option<Common<Socket>> {
+        let ip = to.ip().to_canonical();
+        self.bound.iter().find_map(|(s, at, socket)| {
+            let mine = at.ip().to_canonical();
+            let same = mine == ip
+                || mine.is_unspecified() && (at.is_ipv6() || ip.is_ipv4())
+                || ip.is_unspecified();
+            if *s != stream || at.port() != to.port() || !same {
+                return None;
+            }
+            let socket = socket.upgrade()?;
+            let ready = !stream || matches!(socket.borrow().state, State::Listening(..));
+            ready.then_some(socket)
+        })
+    }
+
+    fn free_port(&mut self, stream: bool) -> Result<u16, Errno> {
+        self.clean();
+        for _ in 0..28_000 {
+            self.last_port = if (32_768..60_999).contains(&self.last_port) {
+                self.last_port + 1
+            } else {
+                32_768
+            };
+            let port = self.last_port;
+            if self
+                .bound
+                .iter()
+                .all(|b| b.0 != stream || b.1.port() != port)
+            {
+                return Ok(port);
+            }
+        }
+        Err(Errno::ADDRINUSE)
+    }
+
+    fn clean(&mut self) {
+        self.bound.retain(|b| b.2.strong_count() > 0);
+        self.names.retain(|n| n.1.strong_count() > 0);
+    }
+
+    /// Notes a connection with the outside, and what the bridge has to do with it.
+    fn add_outside(&mut self, socket: &Common<Socket>, work: Work) {
+        self.last += 1;
+        let id = self.last;
+        let packets = matches!(work, Work::Packets(_));
+        let mut s = socket.borrow_mut();
+        let input = match &s.input {
+            Some(input) => input.clone(),
+            None => common(Pipe::new(LARGE, packets)),
+        };
+        let output = common(Pipe::new(LARGE, packets));
+        input.borrow_mut().bridge = Some(id);
+        output.borrow_mut().bridge = Some(id);
+        s.input = Some(input.clone());
+        s.output = Some(output.clone());
+        let outside = Outside {
+            socket: Rc::downgrade(socket),
+            input,
+            output,
+        };
+        self.outside.insert(id, outside);
+        self.work.push((id, work));
+    }
+
+    /// A connection has come from the outside to a port. `handle` is the socket of Windows.
+    /// Returns whom to wake.
+    pub fn accept(&mut self, port: u16, from: SocketAddr, handle: usize) -> Option<Key> {
+        let to = SocketAddr::new(OWN.into(), port);
+        let listener = self.find(true, to)?;
+        let mut l = listener.borrow_mut();
+        let six = l.family == INET6;
+        if !matches!(&l.state, State::Listening(queue, most) if queue.len() <= *most) {
+            return None;
+        }
+        let new = common(Socket::new(l.family, STREAM, 0, l.process));
+        {
+            let mut n = new.borrow_mut();
+            n.state = State::Connected;
+            n.local = Address::Net(widen(to, six));
+            n.remote = Address::Net(widen(from, six));
+        }
+        self.add_outside(&new, Work::Accepted(handle));
+        let State::Listening(queue, _) = &mut l.state else {
+            return None;
+        };
+        queue.push_back(new);
+        l.changes += 1;
+        drop(l);
+        Some(key(&listener))
+    }
+}
+
+/// An address as a socket of the other version sees it.
+fn widen(address: SocketAddr, six: bool) -> SocketAddr {
+    match address {
+        SocketAddr::V4(a) if six => (a.ip().to_ipv6_mapped(), a.port()).into(),
+        other => other,
+    }
+}
+
+impl Socket {
+    fn new(family: u16, kind: u32, protocol: u32, process: u32) -> Self {
+        Self {
+            family,
+            kind,
+            protocol,
+            local: Address::None,
+            remote: Address::None,
+            state: State::New,
+            input: (kind != STREAM).then(|| common(Pipe::new(LARGE, true))),
+            output: None,
+            read_shut: false,
+            write_shut: false,
+            error: None,
+            told: true,
+            changes: 0,
+            process,
+        }
+    }
+
+    fn is_stream(&self) -> bool {
+        self.kind == STREAM
+    }
+
+    /// How it is, for `poll`.
+    pub fn ready(&self, waits: &mut Waits) -> Ready {
+        let mut out = Ready {
+            events: 0,
+            changes: self.changes,
+        };
+        if let State::Listening(queue, _) = &self.state {
+            out.events = if queue.is_empty() { 0 } else { IN };
+            return out;
+        }
+        if self.error.is_some() {
+            out.events |= ERROR | IN | OUT | CLOSED;
+        }
+        if self.kind != PACKETS && !matches!(self.state, State::Connected) {
+            if matches!(self.state, State::New) {
+                out.events |= OUT | CLOSED;
+            }
+            return out;
+        }
+        let mut closed = 0;
+        if let Some(input) = &self.input {
+            waits.keys.push(key(input));
+            let p = input.borrow();
+            out.changes += p.changes;
+            if p.can_read() || self.read_shut {
+                out.events |= IN;
+            }
+            if (p.writers == 0 || self.read_shut) && self.kind != PACKETS {
+                out.events |= READ_CLOSED;
+                closed += 1;
+            }
+        }
+        match &self.output {
+            Some(output) => {
+                waits.keys.push(key(output));
+                let p = output.borrow();
+                out.changes += p.changes;
+                if p.can_write() || self.write_shut {
+                    out.events |= OUT;
+                }
+                if (p.readers == 0 || self.write_shut) && self.kind != PACKETS {
+                    closed += 1;
+                }
+            }
+            None => out.events |= OUT,
+        }
+        if closed == 2 {
+            out.events |= CLOSED;
+        }
+        out
+    }
+
+    /// Bytes to read at once.
+    pub fn next_size(&self) -> usize {
+        self.input.as_ref().map_or(0, |i| i.borrow().next_size())
+    }
+
+    /// The connection with the outside is there, or not.
+    pub fn connected(&mut self, how: Result<SocketAddr, Errno>) {
+        self.changes += 1;
+        match how {
+            Ok(_) => self.state = State::Connected,
+            Err(error) => {
+                self.state = State::New;
+                self.error = Some(error);
+                (self.input, self.output) = (None, None);
+            }
+        }
+    }
+
+    /// The other end has broken the connection.
+    pub fn broken(&mut self) {
+        self.changes += 1;
+        self.error = Some(Errno::CONNRESET);
+    }
+
+    fn shut(&mut self, read: bool, write: bool, wakes: &mut Vec<Key>) {
+        if read && !self.read_shut {
+            self.read_shut = true;
+            if let Some(input) = &self.input {
+                let mut p = input.borrow_mut();
+                p.readers = p.readers.saturating_sub(1);
+                p.changes += 1;
+                wakes.push(key(input));
+                wakes.extend(p.bridge.map(Key::Bridge));
+            }
+        }
+        if write && !self.write_shut {
+            self.write_shut = true;
+            if let Some(output) = &self.output {
+                let mut p = output.borrow_mut();
+                p.writers = p.writers.saturating_sub(1);
+                p.changes += 1;
+                wakes.push(key(output));
+                wakes.extend(p.bridge.map(Key::Bridge));
+            }
+        }
+    }
+
+    /// Nobody has it open any more. Returns the descriptors that were on their way to it.
+    pub fn close(&mut self, wakes: &mut Vec<Key>) -> Vec<Descriptor> {
+        if let State::Listening(queue, _) = &mut self.state {
+            let queue = std::mem::take(queue);
+            for socket in queue {
+                socket.borrow_mut().close(wakes);
+            }
+        }
+        self.shut(true, true, wakes);
+        self.input
+            .take()
+            .map(|i| i.borrow_mut().abandoned())
+            .unwrap_or_default()
+    }
+}
+
+/// What to send or receive.
+struct Message {
+    name: (u64, u64),
+    parts: Vec<(u64, u64)>,
+    control: (u64, u64),
+}
+
+/// Reads an address as programs write them.
+fn parse(bytes: &[u8]) -> Result<Address, Errno> {
+    let family = u16::from_le_bytes(*bytes.first_chunk().ok_or(Errno::INVAL)?);
+    let port = |b: &[u8]| u16::from_be_bytes([b[2], b[3]]);
+    match family {
+        0 => Ok(Address::None),
+        UNIX => {
+            let path = &bytes[2..];
+            let end = match path.first() {
+                // Names that start with 0 use all the size.
+                Some(0) => path.len(),
+                _ => path.iter().position(|&b| b == 0).unwrap_or(path.len()),
+            };
+            Ok(Address::Unix(path[..end].to_vec()))
+        }
+        INET if bytes.len() >= 16 => {
+            let ip = Ipv4Addr::new(bytes[4], bytes[5], bytes[6], bytes[7]);
+            Ok(Address::Net((ip, port(bytes)).into()))
+        }
+        INET6 if bytes.len() >= 24 => {
+            let ip: [u8; 16] = *bytes[8..].first_chunk().ok_or(Errno::INVAL)?;
+            Ok(Address::Net((Ipv6Addr::from(ip), port(bytes)).into()))
+        }
+        INET | INET6 => Err(Errno::INVAL),
+        _ => Err(Errno::AFNOSUPPORT),
+    }
+}
+
+fn unparse(address: &Address, family: u16) -> Vec<u8> {
+    let mut out = Vec::new();
+    match address {
+        Address::None if family == UNIX => out.extend(UNIX.to_le_bytes()),
+        Address::None => {
+            out.extend(family.to_le_bytes());
+            out.resize(if family == INET { 16 } else { 28 }, 0);
+        }
+        Address::Unix(path) => {
+            out.extend(UNIX.to_le_bytes());
+            out.extend(path);
+            if path.first().is_some_and(|&b| b != 0) {
+                out.push(0);
+            }
+        }
+        Address::Net(SocketAddr::V4(a)) => {
+            out.extend(INET.to_le_bytes());
+            out.extend(a.port().to_be_bytes());
+            out.extend(a.ip().octets());
+            out.resize(16, 0);
+        }
+        Address::Net(SocketAddr::V6(a)) => {
+            out.extend(INET6.to_le_bytes());
+            out.extend(a.port().to_be_bytes());
+            out.extend([0; 4]);
+            out.extend(a.ip().octets());
+            out.resize(28, 0);
+        }
+    }
+    out
+}
+
+impl Call<'_> {
+    fn socket(&self, number: u64) -> Result<Common<Socket>, Errno> {
+        match self.files.what(number)? {
+            What::Socket(socket) => Ok(socket),
+            _ => Err(Errno::NOTSOCK),
+        }
+    }
+
+    fn address(&self, at: u64, size: u64) -> Result<Address, Errno> {
+        if !(2..=128).contains(&size) {
+            return Err(Errno::INVAL);
+        }
+        parse(self.memory.read(at, size)?)
+    }
+
+    fn put_address(&mut self, bytes: &[u8], at: u64, size: u64) -> Result<(), Errno> {
+        if at == 0 || size == 0 {
+            return Ok(());
+        }
+        let room = u32::from_le_bytes(
+            *self
+                .memory
+                .read(size, 4)?
+                .first_chunk()
+                .ok_or(Errno::FAULT)?,
+        );
+        let part = &bytes[..bytes.len().min(room as usize)];
+        self.memory.put(at, part)?;
+        self.memory.put(size, &(bytes.len() as u32).to_le_bytes())
+    }
+
+    fn new_socket(&mut self, family: u64, kind: u64, protocol: u64) -> Result<Socket, Errno> {
+        let family = u16::try_from(family).map_err(|_| Errno::AFNOSUPPORT)?;
+        let base = kind as u32 & 0xf;
+        let good = match (family, base) {
+            (UNIX, 1 | 2 | 5) | (INET | INET6, 1 | 2) => true,
+            (UNIX | INET | INET6, _) => return Err(Errno::SOCKTNOSUPPORT),
+            _ => false,
+        };
+        if !good {
+            return Err(Errno::AFNOSUPPORT);
+        }
+        let process = crate::processes::current();
+        Ok(Socket::new(family, base, protocol as u32, process))
+    }
+
+    fn add_socket(&mut self, socket: Common<Socket>, kind: u64) -> Answer {
+        let flags = kind as u32;
+        self.files
+            .add(What::Socket(socket), 2 | flags & NO_WAIT, flags)
+    }
+
+    fn name_of(&self, path: &[u8]) -> Result<Name, Errno> {
+        if path.first() == Some(&0) {
+            return Ok(Name::Text(path.to_vec()));
+        }
+        let path = String::from_utf8_lossy(path);
+        let id = self.tree.find(self.files.current, &path, true)?;
+        Ok(Name::Node(id))
+    }
+
+    fn bind(&mut self, socket: &Common<Socket>, address: Address) -> Answer {
+        let (stream, family) = {
+            let s = socket.borrow();
+            if s.local != Address::None {
+                return Err(Errno::INVAL);
+            }
+            (s.is_stream(), s.family)
+        };
+        self.net.clean();
+        let address = match address {
+            Address::Net(mut to) => {
+                if family == UNIX || family == INET && to.is_ipv6() {
+                    return Err(Errno::AFNOSUPPORT);
+                }
+                if !is_inside(to.ip()) {
+                    return Err(Errno::ADDRNOTAVAIL);
+                }
+                if to.port() == 0 {
+                    to.set_port(self.net.free_port(stream)?);
+                } else {
+                    let taken = self.net.bound.iter().any(|b| {
+                        let same = b.1.ip() == to.ip()
+                            || b.1.ip().is_unspecified()
+                            || to.ip().is_unspecified();
+                        let versions = b.1.is_ipv6() == to.is_ipv6();
+                        b.0 == stream && b.1.port() == to.port() && same && versions
+                    });
+                    if taken {
+                        return Err(Errno::ADDRINUSE);
+                    }
+                }
+                self.net.bound.push((stream, to, Rc::downgrade(socket)));
+                Address::Net(to)
+            }
+            Address::Unix(mut path) => {
+                if family != UNIX {
+                    return Err(Errno::INVAL);
+                }
+                let name = if path.first().is_none_or(|&b| b == 0) {
+                    if path.is_empty() {
+                        self.net.last_name += 1;
+                        path = format!("\0{:05x}", self.net.last_name).into_bytes();
+                    }
+                    let name = Name::Text(path.clone());
+                    if self.net.names.iter().any(|n| n.0 == name) {
+                        return Err(Errno::ADDRINUSE);
+                    }
+                    name
+                } else {
+                    let text = String::from_utf8_lossy(&path).into_owned();
+                    let (directory, name) = self.tree.place(self.files.current, &text)?;
+                    if self.tree.entries(directory)?.contains_key(name) {
+                        return Err(Errno::ADDRINUSE);
+                    }
+                    let node = Node::new(Kind::Socket, 0o777 & !self.files.mask);
+                    Name::Node(self.tree.add(directory, name, node)?)
+                };
+                self.net.names.push((name, Rc::downgrade(socket)));
+                Address::Unix(path)
+            }
+            Address::None => return Err(Errno::INVAL),
+        };
+        socket.borrow_mut().local = address;
+        Ok(0)
+    }
+
+    /// Gives an address to one that has none, to send from it.
+    fn bind_any(&mut self, socket: &Common<Socket>, to: &Address) -> Result<(), Errno> {
+        let family = socket.borrow().family;
+        if family == UNIX || socket.borrow().local != Address::None {
+            return Ok(());
+        }
+        let ip: IpAddr = match to {
+            Address::Net(to) if to.ip().to_canonical().is_loopback() => to.ip(),
+            _ if family == INET6 => OWN.to_ipv6_mapped().into(),
+            _ => OWN.into(),
+        };
+        self.bind(socket, Address::Net((ip, 0).into())).map(drop)
+    }
+
+    /// The socket that has a local address.
+    fn named(&self, path: &[u8]) -> Result<Common<Socket>, Errno> {
+        let name = self.name_of(path)?;
+        let found = self.net.names.iter().find(|n| n.0 == name);
+        found.and_then(|n| n.1.upgrade()).ok_or(Errno::CONNREFUSED)
+    }
+
+    fn connect(&mut self, number: u64, address: Address) -> Answer {
+        let socket = self.socket(number)?;
+        let waits = self.files.flags(number)? & NO_WAIT == 0;
+        {
+            let mut s = socket.borrow_mut();
+            if s.kind != PACKETS {
+                if !s.told && !matches!(s.state, State::Connecting) {
+                    s.told = true;
+                    return match s.error.take() {
+                        Some(error) => Err(error),
+                        None => Ok(0),
+                    };
+                }
+                match s.state {
+                    State::Connected => return Err(Errno::ISCONN),
+                    State::Listening(..) => return Err(Errno::INVAL),
+                    State::Connecting if waits => {
+                        self.files.waits.keys.push(key(&socket));
+                        return Err(Errno::WAIT);
+                    }
+                    State::Connecting => return Err(Errno::ALREADY),
+                    State::New => {}
+                }
+            }
+        }
+        if socket.borrow().kind == PACKETS {
+            self.bind_any(&socket, &address)?;
+            let mut s = socket.borrow_mut();
+            if let Address::Unix(path) = &address {
+                drop(s);
+                self.named(path)?;
+                s = socket.borrow_mut();
+            }
+            s.remote = address;
+            return Ok(0);
+        }
+        let listener = match &address {
+            Address::Net(to) if socket.borrow().family != UNIX => {
+                if !is_inside(to.ip()) {
+                    self.bind_any(&socket, &address)?;
+                    self.net.add_outside(&socket, Work::Connect(*to));
+                    self.files.wakes.push(Key::Bridge(0));
+                    let mut s = socket.borrow_mut();
+                    s.state = State::Connecting;
+                    s.remote = address;
+                    s.told = false;
+                    if waits {
+                        self.files.waits.keys.push(key(&socket));
+                        return Err(Errno::WAIT);
+                    }
+                    return Err(Errno::INPROGRESS);
+                }
+                self.net.find(true, *to).ok_or(Errno::CONNREFUSED)?
+            }
+            Address::Unix(path) => self.named(path)?,
+            _ => return Err(Errno::AFNOSUPPORT),
+        };
+        self.bind_any(&socket, &address)?;
+        let mut l = listener.borrow_mut();
+        let (family, kind, process) = (l.family, l.kind, l.process);
+        let State::Listening(queue, most) = &mut l.state else {
+            return Err(Errno::CONNREFUSED);
+        };
+        if queue.len() > *most {
+            if !waits {
+                return Err(Errno::AGAIN);
+            }
+            self.files.waits.keys.push(key(&listener));
+            return Err(Errno::WAIT);
+        }
+        let mut s = socket.borrow_mut();
+        if s.kind != kind {
+            return Err(Errno::PROTOTYPE);
+        }
+        let mut other = Socket::new(family, kind, 0, process);
+        join(&mut s, &mut other);
+        let six = family == INET6;
+        other.local = match &address {
+            Address::Net(a) => Address::Net(widen(*a, six)),
+            other => other.clone(),
+        };
+        other.remote = match &s.local {
+            Address::Net(a) => Address::Net(widen(*a, six)),
+            other => other.clone(),
+        };
+        other.process = s.process;
+        s.process = process;
+        s.remote = address;
+        queue.push_back(common(other));
+        l.changes += 1;
+        drop(l);
+        self.files.wakes.push(key(&listener));
+        Ok(0)
+    }
+
+    fn accept(&mut self, number: u64, address: u64, size: u64, flags: u64) -> Answer {
+        let socket = self.socket(number)?;
+        let mut s = socket.borrow_mut();
+        let family = s.family;
+        let State::Listening(queue, most) = &mut s.state else {
+            return Err(Errno::INVAL);
+        };
+        let was_full = queue.len() > *most;
+        let Some(new) = queue.pop_front() else {
+            return self.not_now(number, 0, &[key(&socket)]);
+        };
+        drop(s);
+        if was_full {
+            self.files.wakes.push(key(&socket));
+        }
+        let remote = unparse(&new.borrow().remote, family);
+        let out = self.add_socket(new, flags)?;
+        self.put_address(&remote, address, size)?;
+        Ok(out)
+    }
+
+    /// What to answer when something cannot be done yet.
+    fn not_now(&mut self, number: u64, flags: u64, keys: &[Key]) -> Answer {
+        if flags & DO_NOT_WAIT != 0 || self.files.flags(number)? & NO_WAIT != 0 {
+            return Err(Errno::AGAIN);
+        }
+        self.files.waits.keys.extend(keys);
+        Err(Errno::WAIT)
+    }
+
+    fn message(&self, at: u64) -> Result<Message, Errno> {
+        let get = |place| self.memory.number(at + place);
+        let (list, count) = (get(16)?, get(24)?);
+        if count > 1024 {
+            return Err(Errno::MSGSIZE);
+        }
+        let parts = (0..count)
+            .map(|i| {
+                let at = list + i * 16;
+                Ok((self.memory.number(at)?, self.memory.number(at + 8)?))
+            })
+            .collect::<Result<_, Errno>>()?;
+        Ok(Message {
+            name: (get(0)?, get(8)? & 0xffff_ffff),
+            parts,
+            control: (get(32)?, get(40)?),
+        })
+    }
+
+    /// The descriptors that go with a message.
+    fn rights(&self, control: (u64, u64)) -> Result<Vec<Descriptor>, Errno> {
+        let mut out = Vec::new();
+        let (mut at, end) = (control.0, control.0 + control.1);
+        while control.0 != 0 && at + 16 <= end {
+            let size = self.memory.number(at)?;
+            if size < 16 || at + size > end {
+                return Err(Errno::INVAL);
+            }
+            // SOL_SOCKET and SCM_RIGHTS.
+            if self.memory.number(at + 8)? == 1 | 1 << 32 {
+                for bytes in self.memory.read(at + 16, size - 16)?.as_chunks().0 {
+                    let number = u32::from_le_bytes(*bytes);
+                    out.push(self.files.share(u64::from(number))?);
+                }
+            }
+            at += size.next_multiple_of(8);
+        }
+        Ok(out)
+    }
+
+    fn send(&mut self, number: u64, message: &Message, flags: u64) -> Answer {
+        let socket = self.socket(number)?;
+        let mut bytes = Vec::new();
+        // The usual case does not need a copy.
+        let one = match message.parts[..] {
+            [(at, size)] => Some((at, size)),
+            _ => {
+                for &(at, size) in &message.parts {
+                    bytes.extend(self.memory.read(at, size)?);
+                }
+                None
+            }
+        };
+        let to = if message.name.0 == 0 || message.name.1 == 0 {
+            None
+        } else {
+            Some(self.address(message.name.0, message.name.1)?)
+        };
+        let rights = self.rights(message.control)?;
+        let kind = socket.borrow().kind;
+        let mut from = Address::None;
+        let output = if kind == PACKETS {
+            let to = match to {
+                Some(to) => to,
+                None => socket.borrow().remote.clone(),
+            };
+            self.packet_target(&socket, &to, &mut from)?
+        } else {
+            let mut s = socket.borrow_mut();
+            if let Some(error) = s.error.take() {
+                return Err(error);
+            }
+            match (&s.output, &s.state) {
+                (Some(_), _) if s.write_shut => return self.no_pipe(flags),
+                (Some(output), State::Connected) => output.clone(),
+                (_, State::Connecting) => {
+                    drop(s);
+                    return self.not_now(number, flags, &[key(&socket)]);
+                }
+                _ => return Err(Errno::NOTCONN),
+            }
+        };
+        let bytes = match one {
+            Some((at, size)) => self.memory.read(at, size)?,
+            None => &bytes,
+        };
+        if kind != STREAM && bytes.len() > 0xffff && socket.borrow().family != UNIX {
+            return Err(Errno::MSGSIZE);
+        }
+        let size = bytes.len() as u64;
+        let given = output.borrow_mut().give(bytes, from, rights);
+        match given {
+            Ok(()) => {
+                self.files.wakes.push(key(&output));
+                let bridge = output.borrow().bridge;
+                self.files.wakes.extend(bridge.map(Key::Bridge));
+                Ok(size)
+            }
+            Err(Errno::WAIT) => self.not_now(number, flags, &[key(&output)]),
+            Err(Errno::PIPE) if kind == PACKETS => Err(Errno::CONNREFUSED),
+            Err(Errno::PIPE) => self.no_pipe(flags),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn no_pipe(&self, flags: u64) -> Answer {
+        // The second does not bring a signal.
+        Err(if flags & NO_SIGNAL == 0 {
+            Errno::PIPE
+        } else {
+            Errno::PIPE_QUIET
+        })
+    }
+
+    /// Where a packet has to go, and from which address the other will see it come.
+    fn packet_target(
+        &mut self,
+        socket: &Common<Socket>,
+        to: &Address,
+        from: &mut Address,
+    ) -> Result<Common<Pipe>, Errno> {
+        self.bind_any(socket, to)?;
+        let target = match to {
+            Address::None => {
+                // A pair, made by `socketpair`.
+                return socket.borrow().output.clone().ok_or(Errno::DESTADDRREQ);
+            }
+            Address::Unix(path) => {
+                *from = socket.borrow().local.clone();
+                self.named(path)?
+            }
+            Address::Net(to) if !is_inside(to.ip()) => {
+                // For the outside, the address that goes with the packet is where it goes to.
+                *from = Address::Net(*to);
+                if socket.borrow().output.is_none() {
+                    let six = to.ip().to_canonical().is_ipv6();
+                    self.net.add_outside(socket, Work::Packets(six));
+                    self.files.wakes.push(Key::Bridge(0));
+                }
+                return socket.borrow().output.clone().ok_or(Errno::INVAL);
+            }
+            Address::Net(to) => {
+                *from = socket.borrow().local.clone();
+                self.net.find(false, *to).ok_or(Errno::CONNREFUSED)?
+            }
+        };
+        let six = target.borrow().family == INET6;
+        if let Address::Net(a) = from {
+            *a = widen(*a, six);
+        }
+        let input = target.borrow().input.clone();
+        input.ok_or(Errno::CONNREFUSED)
+    }
+
+    /// Receives. Returns the size, the address of the sender, the descriptors that came and the
+    /// flags to tell.
+    #[allow(clippy::type_complexity, reason = "only used here")]
+    fn receive(
+        &mut self,
+        number: u64,
+        parts: &[(u64, u64)],
+        flags: u64,
+    ) -> Result<(u64, Address, Vec<Descriptor>, u32), Errno> {
+        let socket = self.socket(number)?;
+        let mut s = socket.borrow_mut();
+        let input = match (&s.input, &s.state) {
+            (Some(input), State::Connected) => input.clone(),
+            (Some(input), _) if s.kind == PACKETS => input.clone(),
+            (_, State::Connecting) => {
+                drop(s);
+                return Err(self
+                    .not_now(number, flags, &[key(&socket)])
+                    .err()
+                    .unwrap_or(Errno::AGAIN));
+            }
+            _ => {
+                return Err(s.error.take().unwrap_or(Errno::NOTCONN));
+            }
+        };
+        if s.read_shut {
+            return Ok((0, Address::None, Vec::new(), 0));
+        }
+        let peek = flags & PEEK != 0;
+        let total: u64 = parts.iter().map(|p| p.1).sum();
+        let mut pipe = input.borrow_mut();
+        if flags & WAIT_ALL != 0
+            && s.is_stream()
+            && (pipe.size() as u64) < total.min(LARGE as u64)
+            && pipe.writers > 0
+        {
+            drop((pipe, s));
+            return Err(self
+                .not_now(number, flags, &[key(&input)])
+                .err()
+                .unwrap_or(Errno::AGAIN));
+        }
+        if pipe.size() == 0
+            && let Some(error) = s.error.take()
+        {
+            return Err(error);
+        }
+        let mut temporary = Vec::new();
+        let taken = match parts {
+            [(at, size)] => pipe.take(self.memory.write(*at, *size)?, peek),
+            _ => {
+                temporary.resize((total as usize).min(pipe.next_size()), 0);
+                pipe.take(&mut temporary, peek)
+            }
+        };
+        let taken = match taken {
+            Ok(taken) => taken,
+            Err(Errno::WAIT) => {
+                drop((pipe, s));
+                return Err(self
+                    .not_now(number, flags, &[key(&input)])
+                    .err()
+                    .unwrap_or(Errno::AGAIN));
+            }
+            Err(error) => return Err(error),
+        };
+        if taken.was_full {
+            self.files.wakes.push(key(&input));
+            self.files.wakes.extend(pipe.bridge.map(Key::Bridge));
+        }
+        drop((pipe, s));
+        let mut rest = &temporary[..taken.size.min(temporary.len())];
+        for &(at, size) in parts.iter().filter(|_| !rest.is_empty()) {
+            let size = rest.len().min(size as usize);
+            self.memory.put(at, &rest[..size])?;
+            rest = &rest[size..];
+        }
+        let (mut size, mut out) = (taken.size as u64, 0);
+        if taken.whole > taken.size {
+            out |= TRUNCATED;
+            if flags & u64::from(TRUNCATED) != 0 {
+                size = taken.whole as u64;
+            }
+        }
+        Ok((size, taken.from, taken.rights, out))
+    }
+
+    fn send_message(&mut self, number: u64, at: u64, flags: u64) -> Answer {
+        let message = self.message(at)?;
+        self.send(number, &message, flags)
+    }
+
+    fn receive_message(&mut self, number: u64, at: u64, flags: u64) -> Answer {
+        let message = self.message(at)?;
+        let (size, from, rights, mut out) = self.receive(number, &message.parts, flags)?;
+        let family = self.socket(number)?.borrow().family;
+        if message.name.0 != 0 {
+            let bytes = if from == Address::None {
+                Vec::new()
+            } else {
+                unparse(&from, family)
+            };
+            let part = bytes.len().min(message.name.1 as usize);
+            self.memory.put(message.name.0, &bytes[..part])?;
+            let length = bytes.len() as u32;
+            self.memory.put(at + 8, &length.to_le_bytes())?;
+        }
+        let mut control = 0;
+        if !rights.is_empty() {
+            let room = (message.control.1.saturating_sub(16) / 4) as usize;
+            let mut numbers = Vec::new();
+            for (i, descriptor) in rights.into_iter().enumerate() {
+                if message.control.0 == 0 || i >= room {
+                    // MSG_CTRUNC
+                    out |= 8;
+                    self.files.drop_descriptor(self.tree, descriptor);
+                    continue;
+                }
+                let number = self.files.receive(descriptor, flags & CLOSE_RIGHTS != 0)?;
+                numbers.extend((number as u32).to_le_bytes());
+            }
+            if !numbers.is_empty() {
+                control = 16 + numbers.len() as u64;
+                let head = Structure::default().u64(control).u32(1).u32(1);
+                self.memory.put(message.control.0, &head.0)?;
+                self.memory.put(message.control.0 + 16, &numbers)?;
+            }
+        }
+        self.memory.put(at + 40, &control.to_le_bytes())?;
+        self.memory.put(at + 48, &out.to_le_bytes())?;
+        Ok(size)
+    }
+
+    fn option(&mut self, a: [u64; 6]) -> Answer {
+        const SOCKET: u64 = 1;
+        let socket = self.socket(a[0])?;
+        let mut s = socket.borrow_mut();
+        let value = match (a[1], a[2]) {
+            (SOCKET, 3) => s.kind,
+            (SOCKET, 4) => s.error.take().map_or(0, |e| e.0 as u32),
+            (SOCKET, 7 | 8) => 212_992,
+            (SOCKET, 30) => u32::from(matches!(s.state, State::Listening(..))),
+            (SOCKET, 38) => s.protocol,
+            (SOCKET, 39) => u32::from(s.family),
+            (SOCKET, 17) => {
+                let out = Structure::default().u32(s.process).u32(0).u32(0);
+                drop(s);
+                self.memory.put(a[3], &out.0)?;
+                self.memory.put(a[4], &12_u32.to_le_bytes())?;
+                return Ok(0);
+            }
+            // TCP_MAXSEG
+            (6, 2) => 1460,
+            // TCP_INFO and TCP_CONGESTION
+            (6, 11 | 13) => return Err(Errno::NOPROTOOPT),
+            _ => 0,
+        };
+        drop(s);
+        let room = self.memory.number(a[4]).map(|n| n as u32).unwrap_or(4);
+        let size = room.min(4);
+        self.memory
+            .put(a[3], &value.to_le_bytes()[..size as usize])?;
+        self.memory.put(a[4], &size.to_le_bytes())?;
+        Ok(0)
+    }
+
+    /// Reads from a socket, for `read`.
+    pub fn read_socket(&mut self, number: u64, to: u64, size: u64) -> Answer {
+        Ok(self.receive(number, &[(to, size)], 0)?.0)
+    }
+
+    /// Writes to a socket, for `write`.
+    pub fn write_socket(&mut self, number: u64, from: u64, size: u64) -> Answer {
+        let message = Message {
+            name: (0, 0),
+            parts: vec![(from, size)],
+            control: (0, 0),
+        };
+        self.send(number, &message, 0)
+    }
+
+    /// The system calls about sockets. `None` if it is another one.
+    pub fn net(&mut self, number: u64, a: [u64; 6]) -> Option<Answer> {
+        Some(match number {
+            41 => self.new_socket(a[0], a[1], a[2]).and_then(|s| {
+                let socket = common(s);
+                self.add_socket(socket, a[1])
+            }),
+            42 => self
+                .address(a[1], a[2])
+                .and_then(|address| self.connect(a[0], address)),
+            43 => self.accept(a[0], a[1], a[2], 0),
+            288 => self.accept(a[0], a[1], a[2], a[3]),
+            44 => {
+                let message = Message {
+                    name: (a[4], a[5]),
+                    parts: vec![(a[1], a[2])],
+                    control: (0, 0),
+                };
+                self.send(a[0], &message, a[3])
+            }
+            45 => self.receive_from(a),
+            46 => self.send_message(a[0], a[1], a[2]),
+            47 => self.receive_message(a[0], a[1], a[2]),
+            // sendmmsg, recvmmsg
+            307 | 299 => {
+                let mut done = 0;
+                for i in 0..a[2].min(1024) {
+                    let at = a[1] + i * 64;
+                    let one = if number == 307 {
+                        self.send_message(a[0], at, a[3])
+                    } else {
+                        self.receive_message(a[0], at, a[3])
+                    };
+                    let size = match one {
+                        Ok(size) => size as u32,
+                        Err(error) if done == 0 => return Some(Err(error)),
+                        Err(_) => break,
+                    };
+                    if let Err(error) = self.memory.put(at + 56, &size.to_le_bytes()) {
+                        return Some(Err(error));
+                    }
+                    done += 1;
+                }
+                self.files.waits.keys.clear();
+                Ok(done)
+            }
+            48 => self.socket(a[0]).and_then(|socket| {
+                let mut s = socket.borrow_mut();
+                if s.kind != PACKETS && !matches!(s.state, State::Connected) {
+                    return Err(Errno::NOTCONN);
+                }
+                s.shut(a[1] != 1, a[1] != 0, &mut self.files.wakes);
+                Ok(0)
+            }),
+            49 => self.address(a[1], a[2]).and_then(|address| {
+                let socket = self.socket(a[0])?;
+                self.bind(&socket, address)
+            }),
+            50 => self.listen(a[0], a[1]),
+            51 | 52 => self.socket(a[0]).and_then(|socket| {
+                let s = socket.borrow();
+                if number == 52 && s.remote == Address::None && !matches!(s.state, State::Connected)
+                {
+                    return Err(Errno::NOTCONN);
+                }
+                let address = if number == 51 { &s.local } else { &s.remote };
+                let bytes = unparse(address, s.family);
+                self.put_address(&bytes, a[1], a[2]).map(|()| 0)
+            }),
+            53 => self.pair(a),
+            54 => self.socket(a[0]).map(|_| 0),
+            55 => self.option(a),
+            _ => return None,
+        })
+    }
+
+    fn receive_from(&mut self, a: [u64; 6]) -> Answer {
+        let (size, from, rights, _) = self.receive(a[0], &[(a[1], a[2])], a[3])?;
+        for descriptor in rights {
+            self.files.drop_descriptor(self.tree, descriptor);
+        }
+        if a[4] != 0 {
+            let socket = self.socket(a[0])?;
+            let (family, stream) = (socket.borrow().family, socket.borrow().is_stream());
+            let bytes = if stream {
+                Vec::new()
+            } else {
+                unparse(&from, family)
+            };
+            self.put_address(&bytes, a[4], a[5])?;
+        }
+        Ok(size)
+    }
+
+    fn listen(&mut self, number: u64, most: u64) -> Answer {
+        let socket = self.socket(number)?;
+        if socket.borrow().kind == PACKETS {
+            return Err(Errno::OPNOTSUPP);
+        }
+        self.bind_any(&socket, &Address::None)?;
+        let mut s = socket.borrow_mut();
+        let most = (most as u32 as usize).clamp(1, 4096);
+        let has_address = s.local != Address::None;
+        match &mut s.state {
+            State::Listening(_, old) => *old = most,
+            State::New if has_address => {
+                s.state = State::Listening(VecDeque::new(), most);
+            }
+            _ => return Err(Errno::INVAL),
+        }
+        Ok(0)
+    }
+
+    fn pair(&mut self, a: [u64; 6]) -> Answer {
+        if a[0] != u64::from(UNIX) {
+            return Err(Errno::OPNOTSUPP);
+        }
+        let mut one = self.new_socket(a[0], a[1], a[2])?;
+        let mut other = self.new_socket(a[0], a[1], a[2])?;
+        join(&mut one, &mut other);
+        let first = self.add_socket(common(one), a[1])?;
+        let second = self.add_socket(common(other), a[1])?;
+        self.memory
+            .put(a[3], &(first | second << 32).to_le_bytes())?;
+        Ok(0)
+    }
+}
+
+/// Connects two sockets.
+fn join(one: &mut Socket, other: &mut Socket) {
+    let packets = one.kind != STREAM;
+    let (there, back) = (
+        common(Pipe::new(LARGE, packets)),
+        common(Pipe::new(LARGE, packets)),
+    );
+    (one.output, other.input) = (Some(there.clone()), Some(there));
+    (other.output, one.input) = (Some(back.clone()), Some(back));
+    one.state = State::Connected;
+    other.state = State::Connected;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn addresses_go_and_come_back() {
+        for (address, family) in [
+            (Address::Net(([10, 1, 2, 3], 80).into()), INET),
+            (Address::Net((Ipv6Addr::LOCALHOST, 443).into()), INET6),
+            (Address::Unix(b"/run/x".into()), UNIX),
+            (Address::Unix(b"\0name".into()), UNIX),
+        ] {
+            assert_eq!(parse(&unparse(&address, family)).unwrap(), address);
+        }
+    }
+
+    #[test]
+    fn what_is_inside() {
+        assert!(is_inside("127.0.0.53".parse().unwrap()));
+        assert!(is_inside("::ffff:127.0.0.1".parse().unwrap()));
+        assert!(!is_inside("1.1.1.1".parse().unwrap()));
+    }
+}

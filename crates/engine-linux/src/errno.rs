@@ -1,7 +1,8 @@
 //! Linux error numbers.
 
-/// A Linux error number. Two are only for this engine: `WAIT`, when a call has to be tried again
-/// after something changes, and `OUTSIDE`, when it has to be done without the lock.
+/// A Linux error number. Three are only for this engine: `WAIT`, when a call has to be tried again
+/// after something changes, `OUTSIDE`, when it has to be done without the lock, and
+/// `PIPE_QUIET`, for `PIPE` without its signal.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Errno(pub i32);
 
@@ -26,7 +27,7 @@ numbers! {
     PERM = 1, NOENT = 2, SRCH = 3, INTR = 4, IO = 5, TOOBIG = 7, NOEXEC = 8, BADF = 9, CHILD = 10,
     AGAIN = 11, NOMEM = 12, ACCES = 13, FAULT = 14, EXIST = 17, NODEV = 19, NOTDIR = 20,
     ISDIR = 21, INVAL = 22, MFILE = 24, NOTTY = 25, FBIG = 27, SPIPE = 29, ROFS = 30, PIPE = 32,
-    RANGE = 34, WAIT = 512, OUTSIDE = 513, NAMETOOLONG = 36, NOSYS = 38, NOTEMPTY = 39, LOOP = 40, OVERFLOW = 75, TIMEDOUT = 110,
+    RANGE = 34, WAIT = 512, OUTSIDE = 513, NAMETOOLONG = 36, NOSYS = 38, NOTEMPTY = 39, LOOP = 40, OVERFLOW = 75, NXIO = 6, NOTSOCK = 88, DESTADDRREQ = 89, MSGSIZE = 90, PROTOTYPE = 91, NOPROTOOPT = 92, SOCKTNOSUPPORT = 94, OPNOTSUPP = 95, AFNOSUPPORT = 97, ADDRINUSE = 98, ADDRNOTAVAIL = 99, NETUNREACH = 101, CONNRESET = 104, ISCONN = 106, NOTCONN = 107, TIMEDOUT = 110, CONNREFUSED = 111, HOSTUNREACH = 113, ALREADY = 114, INPROGRESS = 115, PIPE_QUIET = 514,
 }
 
 impl From<std::io::Error> for Errno {
