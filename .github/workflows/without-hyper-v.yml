@@ -91,6 +91,8 @@ jobs:
             $text = sb run $image cmd /c ipconfig; $text; Check 'run with network' ("$text" -match 'IPv4')
             sb run -d --name one $image cmd /c 'echo log line& ping -t 127.0.0.1 >nul'
             $text = sb exec one cmd /c 'echo inside'; Check 'exec' ("$text" -match 'inside')
+            # In a virtual machine of its own, Windows would not see it.
+            Check 'its process is one more of Windows' (Get-Process PING -ErrorAction Ignore)
             sb stop one; Check 'stop' ($LASTEXITCODE -eq 0); sb rm one
             New-Item -ItemType Directory C:\context | Out-Null
             "FROM $image`nUSER ContainerAdministrator`nRUN echo made> C:\made.txt`nCMD type C:\made.txt" | Set-Content C:\context\Dockerfile
