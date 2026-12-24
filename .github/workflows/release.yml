@@ -1,7 +1,9 @@
 # A tag such as v0.1.0 builds silobox.exe and leaves a draft release, to be published by hand.
+# Started by hand, it only leaves the files in the run.
 name: Release
 
 on:
+  workflow_dispatch:
   push:
     tags: ["v*"]
 
@@ -15,21 +17,31 @@ jobs:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - name: The tag and the version agree
+        if: github.ref_type == 'tag'
         shell: pwsh
         run: |
           $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
           if ("v$version" -ne $env:GITHUB_REF_NAME) { throw "tag $env:GITHUB_REF_NAME, version $version" }
       - run: cargo test --workspace --locked
       - run: cargo build --release --locked
-      - name: Draft release
+      - name: Package
         shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
-          $name = "silobox-$env:GITHUB_REF_NAME-x86_64-windows"
+          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          $name = "silobox-v$version-x86_64-windows"
           New-Item -ItemType Directory $name | Out-Null
           Copy-Item target\release\silobox.exe, LICENSE, README.md $name
+          .github\scripts\licenses.ps1 -Out "$name\THIRD-PARTY.txt"
           Compress-Archive $name "$name.zip"
           $hash = (Get-FileHash "$name.zip").Hash.ToLower()
           "$hash  $name.zip" | Set-Content "$name.zip.sha256"
-          gh release create $env:GITHUB_REF_NAME --draft --generate-notes "$name.zip" "$name.zip.sha256"
+      - uses: actions/upload-artifact@v5
+        with:
+          name: silobox
+          path: silobox-v*.zip*
+      - name: Draft release
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create $env:GITHUB_REF_NAME --draft --generate-notes (Get-Item silobox-v*.zip*)
