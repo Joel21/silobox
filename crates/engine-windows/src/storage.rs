@@ -22,6 +22,7 @@ struct LayerDescriptor {
 
 windows_link::link!("vmcompute.dll" "system" fn NameToGuid(name: *const u16, id: *mut GUID) -> i32);
 windows_link::link!("vmcompute.dll" "system" fn CreateSandboxLayer(info: *const DriverInfo, id: *const u16, parent: usize, layers: *const LayerDescriptor, count: u32) -> i32);
+windows_link::link!("vmcompute.dll" "system" fn ImportLayer(info: *const DriverInfo, id: *const u16, path: *const u16, layers: *const LayerDescriptor, count: u32) -> i32);
 windows_link::link!("vmcompute.dll" "system" fn ActivateLayer(info: *const DriverInfo, id: *const u16) -> i32);
 windows_link::link!("vmcompute.dll" "system" fn PrepareLayer(info: *const DriverInfo, id: *const u16, layers: *const LayerDescriptor, count: u32) -> i32);
 windows_link::link!("vmcompute.dll" "system" fn GetLayerMountPath(info: *const DriverInfo, id: *const u16, length: *mut usize, buffer: *mut u16) -> i32);
@@ -49,6 +50,54 @@ fn layer_id(path: &Path) -> Result<GUID, Error> {
         NameToGuid(wide(name).as_ptr(), &mut id)
     })?;
     Ok(id)
+}
+
+/// The parents of a layer, as the service wants them: nearest first.
+pub(crate) struct Parents {
+    // What the descriptors point to. Moving the vectors does not move their contents.
+    _names: Vec<Vec<u16>>,
+    layers: Vec<LayerDescriptor>,
+}
+
+impl Parents {
+    pub(crate) fn new(paths: &[PathBuf]) -> Result<Self, Error> {
+        let names: Vec<Vec<u16>> = paths.iter().map(wide).collect();
+        let layers = paths
+            .iter()
+            .zip(&names)
+            .map(|(path, name)| {
+                Ok(LayerDescriptor {
+                    id: layer_id(path)?,
+                    flags: 0,
+                    path: name.as_ptr(),
+                })
+            })
+            .collect::<Result<_, Error>>()?;
+        Ok(Self {
+            _names: names,
+            layers,
+        })
+    }
+
+    fn count(&self) -> u32 {
+        self.layers.len() as u32
+    }
+}
+
+/// Has Windows turn the unpacked layer in `staging` into the layer `target`.
+pub(crate) fn import_layer(target: &Path, staging: &Path, parents: &Parents) -> Result<(), Error> {
+    // SAFETY: the driver, the NUL-terminated paths and the descriptors outlive the call.
+    check("ImportLayer", unsafe {
+        with_driver(|d| {
+            ImportLayer(
+                d,
+                wide(target).as_ptr(),
+                wide(staging).as_ptr(),
+                parents.layers.as_ptr(),
+                parents.count(),
+            )
+        })
+    })
 }
 
 fn format_guid(id: &GUID) -> String {
@@ -79,35 +128,24 @@ impl Scratch {
     /// Creates a scratch layer in `path`, which must not exist, over `parents`, ordered from
     /// the nearest to the base.
     pub fn create(path: &Path, parents: &[PathBuf]) -> Result<Self, Error> {
-        let names: Vec<Vec<u16>> = parents.iter().map(wide).collect();
-        let ids = parents
-            .iter()
-            .map(|p| layer_id(p))
-            .collect::<Result<Vec<_>, _>>()?;
-        let layers: Vec<LayerDescriptor> = ids
-            .iter()
-            .zip(&names)
-            .map(|(id, name)| LayerDescriptor {
-                id: *id,
-                flags: 0,
-                path: name.as_ptr(),
-            })
-            .collect();
-        let count = layers.len() as u32;
+        let layers = Parents::new(parents)?;
         let id = wide(path);
 
-        // SAFETY: the driver, the NUL-terminated paths and the `count` descriptors, with the
-        // names they point to, all outlive the call.
+        // SAFETY: the driver, the NUL-terminated paths and the descriptors all outlive
+        // the call.
         check("CreateSandboxLayer", unsafe {
-            with_driver(|d| CreateSandboxLayer(d, id.as_ptr(), 0, layers.as_ptr(), count))
+            with_driver(|d| {
+                CreateSandboxLayer(d, id.as_ptr(), 0, layers.layers.as_ptr(), layers.count())
+            })
         })?;
         let mut scratch = Self {
             path: id,
             stage: Stage::Created,
             volume: String::new(),
-            parents: ids
+            parents: layers
+                .layers
                 .iter()
-                .map(format_guid)
+                .map(|l| format_guid(&l.id))
                 .zip(parents.iter().cloned())
                 .collect(),
         };
@@ -119,7 +157,7 @@ impl Scratch {
         scratch.stage = Stage::Active;
         // SAFETY: as above.
         check("PrepareLayer", unsafe {
-            with_driver(|d| PrepareLayer(d, id, layers.as_ptr(), count))
+            with_driver(|d| PrepareLayer(d, id, layers.layers.as_ptr(), layers.count()))
         })?;
         scratch.stage = Stage::Prepared;
         scratch.volume = scratch.mount_path()?;
@@ -181,6 +219,18 @@ impl Drop for Scratch {
             with_driver(|d| DestroyLayer(d, id))
         });
     }
+}
+
+/// Unmounts and deletes the scratch layer of a container whose silobox died.
+pub fn discard_abandoned(path: &Path) -> Result<(), Error> {
+    let id = wide(path);
+    // How far it got is unknown, so the first two may fail; the last one decides.
+    // SAFETY: the driver and the NUL-terminated path outlive the calls.
+    unsafe {
+        with_driver(|d| UnprepareLayer(d, id.as_ptr()));
+        with_driver(|d| DeactivateLayer(d, id.as_ptr()));
+    }
+    destroy_layer(path)
 }
 
 /// Deletes a layer from disk. Its files belong to the system, so an ordinary delete fails.

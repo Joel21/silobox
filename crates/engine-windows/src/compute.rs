@@ -6,10 +6,11 @@ use std::fs::File;
 use std::io;
 use std::os::windows::io::FromRawHandle;
 use std::ptr::null_mut;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use windows_sys::Win32::Foundation::HANDLE;
+use windows_sys::Win32::Foundation::{HANDLE, HCS_E_CONNECTION_TIMEOUT, HCS_E_OPERATION_TIMEOUT};
 use windows_sys::core::PWSTR;
 
 use crate::storage::Scratch;
@@ -38,7 +39,13 @@ windows_link::link!("computecore.dll" "system" fn HcsCreateProcess(system: Handl
 windows_link::link!("computecore.dll" "system" fn HcsWaitForProcessExit(process: Handle, timeout: u32, result: *mut PWSTR) -> i32);
 windows_link::link!("computecore.dll" "system" fn HcsCloseProcess(process: Handle));
 
-const INFINITE: u32 = u32::MAX;
+/// The ways the service says that a wait ran out of time.
+const TIMEOUTS: [i32; 4] = [
+    HCS_E_CONNECTION_TIMEOUT,
+    HCS_E_OPERATION_TIMEOUT,
+    0x8007_0102_u32 as i32, // WAIT_TIMEOUT, the one seen in practice
+    0x8007_05B4_u32 as i32, // ERROR_TIMEOUT
+];
 /// The longest a start or a stop may take before it counts as stuck.
 const TIMEOUT_MS: u32 = 4 * 60 * 1000;
 
@@ -174,8 +181,10 @@ impl System {
     }
 }
 
-impl Drop for System {
-    fn drop(&mut self) {
+impl System {
+    /// Stops everything in the container and waits until it has. Nothing happens if it had
+    /// already stopped.
+    pub fn terminate(&self) {
         if let Ok(operation) = Operation::new() {
             // Fails when the container is already gone, which is fine. Waiting matters: the
             // storage cannot be unmounted before.
@@ -183,6 +192,12 @@ impl Drop for System {
             let code = unsafe { HcsTerminateComputeSystem(self.0, operation.0, null_mut()) };
             let _ = operation.finish("HcsTerminateComputeSystem", code);
         }
+    }
+}
+
+impl Drop for System {
+    fn drop(&mut self) {
+        self.terminate();
         // SAFETY: closed once.
         unsafe { HcsCloseComputeSystem(self.0) };
     }
@@ -267,15 +282,20 @@ pub struct Exit {
 }
 
 impl Process {
-    /// Waits until the process ends. Its output must be read meanwhile, or it may never end.
-    pub fn wait(&self) -> Result<Exit, Error> {
+    /// Waits up to `timeout` for the process to end; `None` if it has not. Its output must be
+    /// read meanwhile, or it may never end.
+    pub fn wait(&self, timeout: Duration) -> Result<Option<Exit>, Error> {
+        let timeout = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);
         let mut text: PWSTR = null_mut();
         // SAFETY: the process handle is live and `text` is writable.
-        let code = unsafe { HcsWaitForProcessExit(self.handle.0, INFINITE, &mut text) };
+        let code = unsafe { HcsWaitForProcessExit(self.handle.0, timeout, &mut text) };
         // SAFETY: the service hands over a string from LocalAlloc, or null.
         let text = unsafe { take_local_string(text) };
+        if TIMEOUTS.contains(&code) {
+            return Ok(None);
+        }
         result("HcsWaitForProcessExit", code, &text)?;
-        parse_exit(&text)
+        parse_exit(&text).map(Some)
     }
 }
 

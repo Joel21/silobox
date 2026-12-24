@@ -3,18 +3,20 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Write};
-use std::path::PathBuf;
+use std::os::windows::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use flate2::read::GzDecoder;
 use silobox_engine_windows::{
-    ProcessSpec, Scratch, System, create_private_dir, destroy_layer, enable_layer_privileges,
-    import_base_layer,
+    Exit, Process, ProcessSpec, Scratch, System, catch_interrupts, create_private_dir,
+    destroy_layer, discard_abandoned, enable_layer_privileges, import, interrupted,
 };
 use silobox_host::Host;
-use silobox_oci::{Image, Platform, Reference, Registry, RunConfig, Store};
+use silobox_oci::{Digest, Image, Platform, Reference, Registry, RunConfig, Store};
 
 use crate::Failure;
 
@@ -57,25 +59,68 @@ impl Home {
         })?)
     }
 
+    /// Held while layers are unpacked or leftovers deleted, by one silobox at a time.
+    fn lock(&self) -> Result<File, Failure> {
+        let file = File::create(self.0.join("lock"))?;
+        file.lock()?;
+        Ok(file)
+    }
+
     /// Directories of the image's layers, nearest first, unpacking what is missing.
     fn layers(&self, image: &Image) -> Result<Vec<PathBuf>, Failure> {
-        let [base] = &image.manifest.layers[..] else {
-            return Err("only images with a single layer can run yet".into());
-        };
-        let target = self.0.join("layers").join(base.digest.hex());
-        // A layer cannot be unpacked elsewhere and renamed: Windows writes the absolute path
-        // of one of its virtual disks into another. So a mark beside it says it is whole.
-        let ready = target.with_extension("ready");
-        if !ready.is_file() {
-            if target.is_dir() {
-                destroy_layer(&target)?;
+        let _lock = self.lock()?;
+        let store = Store::open(&self.0)?;
+        let mut nearest_first: Vec<PathBuf> = Vec::new();
+        let mut parent: Option<Digest> = None;
+        for layer in &image.manifest.layers {
+            let id = match &parent {
+                Some(parent) => layer.digest.on(parent),
+                None => layer.digest.clone(),
+            };
+            let target = self.0.join("layers").join(id.hex());
+            // A layer cannot be unpacked elsewhere and renamed: Windows writes the absolute
+            // path of one of its virtual disks into another. So a mark beside it says it is
+            // whole.
+            let ready = target.with_extension("ready");
+            if !ready.is_file() {
+                if target.is_dir() {
+                    destroy_layer(&target)?;
+                }
+                eprintln!("silobox: unpacking {}", &layer.digest.hex()[..12]);
+                let blob = BufReader::new(File::open(store.path(&layer.digest))?);
+                import(
+                    open_layer(&layer.media_type, blob)?,
+                    &target,
+                    &nearest_first,
+                )?;
+                File::create(&ready)?;
             }
-            eprintln!("silobox: unpacking {}", &base.digest.hex()[..12]);
-            let blob = BufReader::new(File::open(Store::open(&self.0)?.path(&base.digest))?);
-            import_base_layer(open_layer(&base.media_type, blob)?, &target)?;
-            File::create(&ready)?;
+            nearest_first.insert(0, target);
+            parent = Some(id);
         }
-        Ok(vec![target])
+        if nearest_first.is_empty() {
+            return Err("the image has no layers".into());
+        }
+        Ok(nearest_first)
+    }
+
+    /// Deletes the containers whose silobox was killed. A living one keeps its lock open.
+    fn sweep(&self) -> Result<(), Failure> {
+        let _lock = self.lock()?;
+        for entry in fs::read_dir(self.0.join("containers"))? {
+            let path = entry?.path();
+            if !path.is_dir() {
+                // A lock; this fails if it is in use.
+                let _ = fs::remove_file(&path);
+                continue;
+            }
+            if let Ok(_lock) = lock_container(&path)
+                && let Err(e) = discard_abandoned(&path)
+            {
+                eprintln!("silobox: deleting an abandoned container: {e}");
+            }
+        }
+        Ok(())
     }
 
     /// Runs a container to its end, with the terminal attached.
@@ -87,28 +132,55 @@ impl Home {
     ) -> Result<ExitCode, Failure> {
         let image = self.pull(reference)?;
         let parents = self.layers(&image)?;
+        self.sweep()?;
         let id = new_id();
         let spec = process_spec(&image.config.config, arguments, interactive)?;
+        let path = self.0.join("containers").join(&id);
+        catch_interrupts()?;
 
         // Declared in this order so that they are dropped in the opposite one.
-        let scratch = Scratch::create(&self.0.join("containers").join(&id), &parents)?;
+        let _lock = lock_container(&path)?;
+        let scratch = Scratch::create(&path, &parents)?;
         let system = System::start(&id, &id[..12], &scratch)?;
         let mut process = system.spawn(&spec)?;
 
         if let Some(mut stdin) = process.console.stdin.take() {
             // Not waited for: it may be reading a terminal nobody writes to any more.
-            thread::spawn(move || forward(&mut io::stdin(), &mut stdin));
+            thread::spawn(move || forward(&mut io::stdin(), &mut stdin, &AtomicU64::new(0)));
         }
         let (stdout, stderr) = (process.console.stdout.take(), process.console.stderr.take());
+        let steps = [AtomicU64::new(0), AtomicU64::new(0)];
         let exit = thread::scope(|scope| {
-            if let Some(mut pipe) = stdout {
-                scope.spawn(move || forward(&mut pipe, &mut io::stdout()));
+            let [out, err] = &steps;
+            let readers = [
+                stdout.map(|mut p| scope.spawn(move || forward(&mut p, &mut io::stdout(), out))),
+                stderr.map(|mut p| scope.spawn(move || forward(&mut p, &mut io::stderr(), err))),
+            ];
+            let exit = wait(&process);
+            // The rest of the output is still on its way. If nothing comes for a while, it is
+            // a process left behind that keeps the pipes open.
+            let mut seen = [0, 0];
+            let mut limit = Instant::now() + Duration::from_secs(2);
+            while matches!(exit, Ok(Some(_)))
+                && !interrupted()
+                && Instant::now() < limit
+                && readers.iter().flatten().any(|r| !r.is_finished())
+            {
+                let now = [0, 1].map(|i| steps[i].load(Ordering::Relaxed));
+                if now != seen || now.iter().any(|n| n % 2 == 1) {
+                    seen = now;
+                    limit = Instant::now() + Duration::from_secs(2);
+                }
+                thread::sleep(Duration::from_millis(1));
             }
-            if let Some(mut pipe) = stderr {
-                scope.spawn(move || forward(&mut pipe, &mut io::stderr()));
-            }
-            process.wait()
+            // This closes the pipes, and with them the readers.
+            system.terminate();
+            exit
         })?;
+        let Some(exit) = exit else {
+            // What a shell reports for Ctrl+C.
+            return Ok(ExitCode::from(130));
+        };
         // A Windows exit code has 32 bits; what does not fit in 8 is still a failure.
         Ok(match u8::try_from(exit.code) {
             Ok(code) => code.into(),
@@ -120,6 +192,29 @@ impl Home {
     }
 }
 
+/// Waits for the end of a process, or `None` if the user interrupts first.
+fn wait(process: &Process) -> Result<Option<Exit>, Failure> {
+    while !interrupted() {
+        if let Some(exit) = process.wait(Duration::from_millis(100))? {
+            return Ok(Some(exit));
+        }
+    }
+    Ok(None)
+}
+
+/// Marks the container in `path` as in use. Windows lets go of the mark when silobox ends, in
+/// whatever way.
+fn lock_container(path: &Path) -> io::Result<File> {
+    const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+    const DELETE_AND_WRITE: u32 = 0x0001_0000 | 0x4000_0000;
+    File::options()
+        .access_mode(DELETE_AND_WRITE)
+        .write(true)
+        .create(true)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+        .open(path.with_extension("lock"))
+}
 fn open_layer(media_type: &str, blob: impl Read + 'static) -> Result<Box<dyn Read>, Failure> {
     if media_type.ends_with("gzip") {
         Ok(Box::new(GzDecoder::new(blob)))
@@ -130,15 +225,15 @@ fn open_layer(media_type: &str, blob: impl Read + 'static) -> Result<Box<dyn Rea
     }
 }
 
-/// Copies until either end closes. Each piece is flushed, so that prompts show up.
-fn forward(from: &mut impl Read, to: &mut impl Write) {
+/// Copies until either end closes. Each piece is flushed, so that prompts show up. `steps`
+/// counts reads and writes, so it is odd while there is something to write.
+fn forward(from: &mut impl Read, to: &mut impl Write, steps: &AtomicU64) {
     let mut buffer = [0; 8192];
     while let Ok(n @ 1..) = from.read(&mut buffer) {
-        if to
-            .write_all(&buffer[..n])
-            .and_then(|()| to.flush())
-            .is_err()
-        {
+        steps.fetch_add(1, Ordering::Relaxed);
+        let written = to.write_all(&buffer[..n]).and_then(|()| to.flush());
+        steps.fetch_add(1, Ordering::Relaxed);
+        if written.is_err() {
             break;
         }
     }
@@ -219,6 +314,16 @@ fn quote(argument: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_container_in_use_cannot_be_locked_again() {
+        let path = std::env::temp_dir().join(format!("silobox-lock-{}", std::process::id()));
+        let lock = lock_container(&path).unwrap();
+        assert!(lock_container(&path).is_err());
+        assert!(fs::remove_file(path.with_extension("lock")).is_err());
+        drop(lock);
+        assert!(!path.with_extension("lock").exists());
+    }
 
     #[test]
     fn arguments_are_quoted_only_when_needed() {

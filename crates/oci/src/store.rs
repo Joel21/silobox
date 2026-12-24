@@ -25,6 +25,13 @@ impl Digest {
         Self::finish(Sha256::new_with_prefix(bytes))
     }
 
+    /// Identifies the layer `self` when it sits on `parent`, itself identified in the same way;
+    /// a base layer is identified by its own digest. The same layer on another parent unpacks
+    /// to something else.
+    pub fn on(&self, parent: &Self) -> Self {
+        Self::of(format!("{parent} {self}").as_bytes())
+    }
+
     fn finish(hasher: Sha256) -> Self {
         use fmt::Write as _;
         let mut hex = String::with_capacity(64);

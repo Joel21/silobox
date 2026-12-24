@@ -5,11 +5,13 @@
 
 mod backup;
 mod compute;
+mod interrupt;
 mod layer;
 mod storage;
 mod win;
 
 pub use compute::{Console, Exit, Process, ProcessSpec, System};
-pub use layer::import_base_layer;
-pub use storage::{Scratch, destroy_layer};
+pub use interrupt::{catch_interrupts, interrupted};
+pub use layer::import;
+pub use storage::{Scratch, destroy_layer, discard_abandoned};
 pub use win::{Error, create_private_dir, enable_layer_privileges};

@@ -3,7 +3,7 @@
 
 use std::ffi::c_void;
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, BufWriter, Read, Write as _};
 use std::os::windows::io::AsRawHandle;
 use std::ptr::null_mut;
 
@@ -16,46 +16,52 @@ const BACKUP_ALTERNATE_DATA: u32 = 4;
 const BACKUP_REPARSE_DATA: u32 = 8;
 
 /// A file being restored.
-pub(crate) struct BackupWriter {
+struct Restored {
     file: File,
     context: *mut c_void,
+    security: bool,
 }
 
+enum Sink {
+    /// Windows interprets the streams.
+    Restore(Restored),
+    /// The streams are kept as they are, for `ImportLayer` to interpret.
+    Raw(BufWriter<File>),
+}
+
+/// Writes one file as a series of backup streams.
+pub(crate) struct BackupWriter(Sink);
+
 impl BackupWriter {
-    pub(crate) fn new(file: File) -> Self {
-        Self {
+    /// Restores into `file`, with its owner and permissions if `security` is set.
+    pub(crate) fn restore(file: File, security: bool) -> Self {
+        Self(Sink::Restore(Restored {
             file,
             context: null_mut(),
+            security,
+        }))
+    }
+
+    /// Stores the streams in `file` after the attributes, as layers are handed to Windows.
+    pub(crate) fn raw(file: File, attributes: u32) -> io::Result<Self> {
+        let mut file = BufWriter::with_capacity(1 << 16, file);
+        file.write_all(&attributes.to_le_bytes())?;
+        Ok(Self(Sink::Raw(file)))
+    }
+
+    /// Makes sure everything is written.
+    pub(crate) fn finish(self) -> io::Result<()> {
+        match self.0 {
+            Sink::Restore(_) => Ok(()),
+            Sink::Raw(mut file) => file.flush(),
         }
     }
 
     fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
-        let mut rest = bytes;
-        while !rest.is_empty() {
-            let mut written = 0;
-            let length = u32::try_from(rest.len()).unwrap_or(u32::MAX);
-            // SAFETY: the handle is open, the buffer holds `length` bytes, and `context` is
-            // the one this same file has used since it was null.
-            let ok = unsafe {
-                BackupWrite(
-                    self.file.as_raw_handle(),
-                    rest.as_ptr(),
-                    length,
-                    &mut written,
-                    0,
-                    1,
-                    &mut self.context,
-                )
-            };
-            if ok == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            if written == 0 {
-                return Err(io::ErrorKind::WriteZero.into());
-            }
-            rest = &rest[written as usize..];
+        match &mut self.0 {
+            Sink::Restore(file) => file.write(bytes),
+            Sink::Raw(file) => file.write_all(bytes),
         }
-        Ok(())
     }
 
     fn small(&mut self, id: u32, data: &[u8]) -> io::Result<()> {
@@ -112,7 +118,38 @@ impl BackupWriter {
     }
 }
 
-impl Drop for BackupWriter {
+impl Restored {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            let mut written = 0;
+            let length = u32::try_from(rest.len()).unwrap_or(u32::MAX);
+            // SAFETY: the handle is open, the buffer holds `length` bytes, and `context` is
+            // the one this same file has used since it was null.
+            let ok = unsafe {
+                BackupWrite(
+                    self.file.as_raw_handle(),
+                    rest.as_ptr(),
+                    length,
+                    &mut written,
+                    0,
+                    self.security.into(),
+                    &mut self.context,
+                )
+            };
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if written == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            rest = &rest[written as usize..];
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Restored {
     fn drop(&mut self) {
         if !self.context.is_null() {
             let mut written = 0;
@@ -250,10 +287,10 @@ mod tests {
     #[test]
     fn a_restored_file_has_its_contents_and_streams() {
         let path = std::env::temp_dir().join(format!("silobox-backup-{}", std::process::id()));
-        let mut writer = BackupWriter::new(File::create(&path).unwrap());
+        let mut writer = BackupWriter::restore(File::create(&path).unwrap(), true);
         writer.data(5, &mut &b"hello"[..]).unwrap();
         writer.alternate(":more", 3, &mut &b"abc"[..]).unwrap();
-        drop(writer);
+        writer.finish().unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"hello");
         let mut stream = path.clone().into_os_string();
         stream.push(":more");
