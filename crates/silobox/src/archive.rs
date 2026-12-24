@@ -1,5 +1,5 @@
-//! `silobox save` and `silobox load`: images in a tar file, in the OCI layout. Docker 25 and
-//! later writes and reads it too.
+//! `silobox save` and `silobox load`: images in a tar file, in the OCI layout. Docker
+//! writes it too since version 25, and to read it wants a list of its own besides.
 
 use std::collections::HashSet;
 use std::fs::File;
@@ -42,6 +42,7 @@ impl Home {
         add("oci-layout", layout.len() as u64, &mut layout.as_slice())?;
         let mut done = HashSet::new();
         let mut entries = Vec::new();
+        let mut for_docker = Vec::new();
         for (text, reference) in &images {
             let manifest: Manifest = serde_json::from_str(text)?;
             for blob in std::iter::once(&manifest.config).chain(&manifest.layers) {
@@ -59,6 +60,11 @@ impl Home {
                 .as_str()
                 .unwrap_or("application/vnd.oci.image.manifest.v1+json")
                 .to_owned();
+            for_docker.push(json!({
+                "Config": blob_name(&manifest.config.digest),
+                "RepoTags": [reference.to_string()],
+                "Layers": manifest.layers.iter().map(|l| blob_name(&l.digest)).collect::<Vec<_>>(),
+            }));
             entries.push(json!({
                 "mediaType": kind,
                 "digest": digest,
@@ -73,6 +79,8 @@ impl Home {
         })
         .to_string();
         add("index.json", index.len() as u64, &mut index.as_bytes())?;
+        let list = serde_json::to_string(&for_docker)?;
+        add("manifest.json", list.len() as u64, &mut list.as_bytes())?;
         tar.into_inner()?.flush()?;
         Ok(())
     }
