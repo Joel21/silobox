@@ -1,0 +1,203 @@
+//! The writable layer of a container, and the view that joins it with the image.
+
+use std::path::{Path, PathBuf};
+use std::ptr::null_mut;
+
+use windows_sys::core::GUID;
+
+use crate::win::{Error, check, wide};
+
+#[repr(C)]
+struct DriverInfo {
+    flavour: i32,
+    home: *const u16,
+}
+
+#[repr(C)]
+struct LayerDescriptor {
+    id: GUID,
+    flags: u32,
+    path: *const u16,
+}
+
+windows_link::link!("vmcompute.dll" "system" fn NameToGuid(name: *const u16, id: *mut GUID) -> i32);
+windows_link::link!("vmcompute.dll" "system" fn CreateSandboxLayer(info: *const DriverInfo, id: *const u16, parent: usize, layers: *const LayerDescriptor, count: u32) -> i32);
+windows_link::link!("vmcompute.dll" "system" fn ActivateLayer(info: *const DriverInfo, id: *const u16) -> i32);
+windows_link::link!("vmcompute.dll" "system" fn PrepareLayer(info: *const DriverInfo, id: *const u16, layers: *const LayerDescriptor, count: u32) -> i32);
+windows_link::link!("vmcompute.dll" "system" fn GetLayerMountPath(info: *const DriverInfo, id: *const u16, length: *mut usize, buffer: *mut u16) -> i32);
+windows_link::link!("vmcompute.dll" "system" fn UnprepareLayer(info: *const DriverInfo, id: *const u16) -> i32);
+windows_link::link!("vmcompute.dll" "system" fn DeactivateLayer(info: *const DriverInfo, id: *const u16) -> i32);
+windows_link::link!("vmcompute.dll" "system" fn DestroyLayer(info: *const DriverInfo, id: *const u16) -> i32);
+
+/// Calls `f` with the driver silobox uses (the file system filter) and no home directory.
+fn with_driver<T>(f: impl FnOnce(*const DriverInfo) -> T) -> T {
+    let home = 0u16;
+    f(&DriverInfo {
+        flavour: 1,
+        home: &home,
+    })
+}
+
+/// Identifier the service gives to the layer in `path`, from the name of its directory.
+fn layer_id(path: &Path) -> Result<GUID, Error> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| Error::Layer(format!("{}: no name", path.display())))?;
+    let mut id = GUID::from_u128(0);
+    // SAFETY: the name is NUL-terminated and `id` is writable.
+    check("NameToGuid", unsafe {
+        NameToGuid(wide(name).as_ptr(), &mut id)
+    })?;
+    Ok(id)
+}
+
+fn format_guid(id: &GUID) -> String {
+    let d = id.data4;
+    format!(
+        "{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        id.data1, id.data2, id.data3, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]
+    )
+}
+
+/// How far the scratch layer got, so that dropping it undoes exactly that.
+#[derive(PartialEq, PartialOrd)]
+enum Stage {
+    Created,
+    Active,
+    Prepared,
+}
+
+/// The writable layer of one container, mounted. Dropping it unmounts and deletes it.
+pub struct Scratch {
+    path: Vec<u16>,
+    stage: Stage,
+    volume: String,
+    parents: Vec<(String, PathBuf)>,
+}
+
+impl Scratch {
+    /// Creates a scratch layer in `path`, which must not exist, over `parents`, ordered from
+    /// the nearest to the base.
+    pub fn create(path: &Path, parents: &[PathBuf]) -> Result<Self, Error> {
+        let names: Vec<Vec<u16>> = parents.iter().map(wide).collect();
+        let ids = parents
+            .iter()
+            .map(|p| layer_id(p))
+            .collect::<Result<Vec<_>, _>>()?;
+        let layers: Vec<LayerDescriptor> = ids
+            .iter()
+            .zip(&names)
+            .map(|(id, name)| LayerDescriptor {
+                id: *id,
+                flags: 0,
+                path: name.as_ptr(),
+            })
+            .collect();
+        let count = layers.len() as u32;
+        let id = wide(path);
+
+        // SAFETY: the driver, the NUL-terminated paths and the `count` descriptors, with the
+        // names they point to, all outlive the call.
+        check("CreateSandboxLayer", unsafe {
+            with_driver(|d| CreateSandboxLayer(d, id.as_ptr(), 0, layers.as_ptr(), count))
+        })?;
+        let mut scratch = Self {
+            path: id,
+            stage: Stage::Created,
+            volume: String::new(),
+            parents: ids
+                .iter()
+                .map(format_guid)
+                .zip(parents.iter().cloned())
+                .collect(),
+        };
+        let id = scratch.path.as_ptr();
+        // SAFETY: as above.
+        check("ActivateLayer", unsafe {
+            with_driver(|d| ActivateLayer(d, id))
+        })?;
+        scratch.stage = Stage::Active;
+        // SAFETY: as above.
+        check("PrepareLayer", unsafe {
+            with_driver(|d| PrepareLayer(d, id, layers.as_ptr(), count))
+        })?;
+        scratch.stage = Stage::Prepared;
+        scratch.volume = scratch.mount_path()?;
+        Ok(scratch)
+    }
+
+    fn mount_path(&self) -> Result<String, Error> {
+        let mut length = 0;
+        // SAFETY: a null buffer asks for the length only.
+        check("GetLayerMountPath", unsafe {
+            with_driver(|d| GetLayerMountPath(d, self.path.as_ptr(), &mut length, null_mut()))
+        })?;
+        let mut buffer = vec![0u16; length];
+        // SAFETY: the buffer has the length just asked for.
+        check("GetLayerMountPath", unsafe {
+            with_driver(|d| {
+                GetLayerMountPath(d, self.path.as_ptr(), &mut length, buffer.as_mut_ptr())
+            })
+        })?;
+        let end = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+        Ok(String::from_utf16_lossy(&buffer[..end]))
+    }
+
+    /// Volume with the container's file system.
+    pub fn volume(&self) -> &str {
+        &self.volume
+    }
+
+    /// Identifier and directory of each parent, nearest first.
+    pub fn parents(&self) -> impl Iterator<Item = (&str, &Path)> {
+        self.parents
+            .iter()
+            .map(|(id, p)| (id.as_str(), p.as_path()))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let id = self.path.as_ptr();
+        let report = |call: &str, code: i32| {
+            if let Err(e) = check(call, code) {
+                eprintln!("silobox: cleaning up: {e}");
+            }
+        };
+        if self.stage >= Stage::Prepared {
+            // SAFETY: the path is NUL-terminated and the layer is prepared.
+            report("UnprepareLayer", unsafe {
+                with_driver(|d| UnprepareLayer(d, id))
+            });
+        }
+        if self.stage >= Stage::Active {
+            // SAFETY: the path is NUL-terminated and the layer is active.
+            report("DeactivateLayer", unsafe {
+                with_driver(|d| DeactivateLayer(d, id))
+            });
+        }
+        // SAFETY: the path is NUL-terminated and names the layer this value created.
+        report("DestroyLayer", unsafe {
+            with_driver(|d| DestroyLayer(d, id))
+        });
+    }
+}
+
+/// Deletes a layer from disk. Its files belong to the system, so an ordinary delete fails.
+pub fn destroy_layer(path: &Path) -> Result<(), Error> {
+    // SAFETY: the path is NUL-terminated.
+    check("DestroyLayer", unsafe {
+        with_driver(|d| DestroyLayer(d, wide(path).as_ptr()))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guids_print_in_the_usual_order() {
+        let id = GUID::from_u128(0x00112233_4455_6677_8899_aabbccddeeff);
+        assert_eq!(format_guid(&id), "00112233-4455-6677-8899-aabbccddeeff");
+    }
+}

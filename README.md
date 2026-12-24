@@ -3,8 +3,9 @@
 Containers on Windows without a virtual machine: no Hyper-V, no WSL, no background daemon.
 One Rust binary with a command line that will feel familiar to a Docker user.
 
-> **Early work.** silobox cannot run a container yet. Today it has one command, `doctor`,
-> which checks whether a Windows installation is ready.
+> **Early work.** `doctor` checks whether a Windows installation is ready. `pull` and `run` are
+> written for Windows images with a single layer, such as Nano Server, but **no container has been
+> started with them yet**.
 
 ## The idea
 

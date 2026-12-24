@@ -90,6 +90,11 @@ impl Host {
     pub fn probe() -> Self {
         probe::probe()
     }
+
+    /// Only the build number, or 0 if it cannot be read.
+    pub fn build_number() -> u32 {
+        probe::build_number()
+    }
 }
 
 /// Judges whether `host` can run Windows containers with process isolation.

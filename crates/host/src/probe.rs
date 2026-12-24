@@ -23,9 +23,7 @@ use crate::{Feature, HcsError, Host, Service};
 pub(crate) fn probe() -> Host {
     Host {
         edition: registry_string("EditionID").unwrap_or_else(|| "unknown edition".into()),
-        build: registry_string("CurrentBuild")
-            .and_then(|b| b.parse().ok())
-            .unwrap_or(0),
+        build: build_number(),
         revision: registry_u32("UBR").unwrap_or(0),
         // SAFETY: takes no arguments.
         elevated: unsafe { IsUserAnAdmin() } != 0,
@@ -35,6 +33,12 @@ pub(crate) fn probe() -> Host {
         hns: service("hns"),
         hcs: hcs_basic_properties(),
     }
+}
+
+pub(crate) fn build_number() -> u32 {
+    registry_string("CurrentBuild")
+        .and_then(|b| b.parse().ok())
+        .unwrap_or(0)
 }
 
 fn wide(s: &str) -> Vec<u16> {

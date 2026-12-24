@@ -10,7 +10,10 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+flate2 = "1.1.11"
+silobox-engine-windows.workspace = true
 silobox-host.workspace = true
+silobox-oci.workspace = true
 
 [lints]
 workspace = true
