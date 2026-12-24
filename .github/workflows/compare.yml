@@ -10,6 +10,8 @@ jobs:
     defaults: {run: {shell: pwsh}}
     steps:
       - uses: actions/checkout@v5
+        with:
+          path: silobox
       - uses: actions/checkout@v5
         with:
           repository: erycson/Elfo
@@ -19,16 +21,16 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
-            .
+            silobox
             elfo
       - name: Build both
         run: |
-          cargo test --release --locked -p silobox-engine-linux --test alpine --no-run
-          cd elfo && cargo build --release --locked
+          cd silobox && cargo test --release --locked -p silobox-engine-linux --test alpine --no-run
+          cd ../elfo && cargo build --release --locked
       - name: Compare
         run: |
           curl.exe -sSfLO https://dl-cdn.alpinelinux.org/alpine/v3.22/releases/x86_64/alpine-minirootfs-3.22.0-x86_64.tar.gz
-          $own = (Get-ChildItem target\release -Recurse -Filter 'alpine-*.exe')[0].FullName
+          $own = (Get-ChildItem silobox\target\release -Recurse -Filter 'alpine-*.exe')[0].FullName
           $elfo = "$pwd\elfo\target\release\elfo.exe"
           $env:ELFO_HOME = "$env:RUNNER_TEMP\elfo"
           & $elfo run --rm alpine:3.22 true 2>&1 | Out-Null
