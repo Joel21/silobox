@@ -78,21 +78,22 @@ jobs:
           }
           Invoke-Command $guest -ArgumentList $env:IMAGE {
             param($image)
-            $sb = 'C:\silobox\silobox.exe'
+            # What a program writes to its errors would pass for a failure through the session.
+            function sb { C:\silobox\silobox.exe @args 2>&1 | ForEach-Object { "$_" } }
             Get-WindowsOptionalFeature -Online | Where-Object FeatureName -match 'Hyper|VirtualMachine|Subsystem-Linux|^Containers$' | ForEach-Object { "$($_.FeatureName): $($_.State)" }
             $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
             "virtualization in the processor: $($cpu.VirtualizationFirmwareEnabled)"
             Get-Service vmms, vmcompute, hns -ErrorAction Ignore | ForEach-Object { "$($_.Name): $($_.Status)" }
             if ((Get-WindowsOptionalFeature -Online -FeatureName Microsoft-Hyper-V).State -eq 'Enabled') { throw 'it has Hyper-V' }
-            & $sb doctor
+            sb doctor
             function Check($what, $ok) { if ($ok) { "PASS $what" } else { throw "FAIL $what" } }
-            $text = & $sb run --network none $image cmd /c 'echo hello& ver'; $text; Check 'run' ("$text" -match 'hello')
-            $text = & $sb run $image cmd /c ipconfig; $text; Check 'run with network' ("$text" -match 'IPv4')
-            & $sb run -d --name one $image cmd /c 'echo log line& ping -t 127.0.0.1 >nul'
-            $text = & $sb exec one cmd /c 'echo inside'; Check 'exec' ("$text" -match 'inside')
-            & $sb stop one; Check 'stop' ($LASTEXITCODE -eq 0); & $sb rm one
+            $text = sb run --network none $image cmd /c 'echo hello& ver'; $text; Check 'run' ("$text" -match 'hello')
+            $text = sb run $image cmd /c ipconfig; $text; Check 'run with network' ("$text" -match 'IPv4')
+            sb run -d --name one $image cmd /c 'echo log line& ping -t 127.0.0.1 >nul'
+            $text = sb exec one cmd /c 'echo inside'; Check 'exec' ("$text" -match 'inside')
+            sb stop one; Check 'stop' ($LASTEXITCODE -eq 0); sb rm one
             New-Item -ItemType Directory C:\context | Out-Null
             "FROM $image`nUSER ContainerAdministrator`nRUN echo made> C:\made.txt`nCMD type C:\made.txt" | Set-Content C:\context\Dockerfile
-            & $sb build -t test C:\context
-            $text = & $sb run --network none test; Check 'build' ("$text" -match 'made')
+            sb build -t test C:\context
+            $text = sb run --network none test; Check 'build' ("$text" -match 'made')
           }

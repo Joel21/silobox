@@ -11,8 +11,8 @@ silobox compose up -d
 ```
 
 > **Early work.** Only Windows images run today; Linux images are the next engine. silobox has been
-> tried on a single PC, which has Hyper-V turned on. It uses nothing from Hyper-V, but running on a
-> Windows without it is still to be shown.
+> tried on one Windows 11 PC and on Windows Server 2025, also with Hyper-V, the virtual machine
+> platform and WSL all turned off ([how](.github/workflows/without-hyper-v.yml)).
 
 ## What works
 
