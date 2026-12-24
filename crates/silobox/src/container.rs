@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -62,19 +62,18 @@ impl Home {
         let [base] = &image.manifest.layers[..] else {
             return Err("only images with a single layer can run yet".into());
         };
-        let target = self.0.join_layers(base.digest.hex());
-        if !target.is_dir() {
-            eprintln!("silobox: unpacking {}", &base.digest.hex()[..12]);
-            // The final name only ever holds a whole layer.
-            let partial = self
-                .0
-                .join_layers(&format!("{}.partial", base.digest.hex()));
-            if partial.is_dir() {
-                destroy_layer(&partial)?;
+        let target = self.0.join("layers").join(base.digest.hex());
+        // A layer cannot be unpacked elsewhere and renamed: Windows writes the absolute path
+        // of one of its virtual disks into another. So a mark beside it says it is whole.
+        let ready = target.with_extension("ready");
+        if !ready.is_file() {
+            if target.is_dir() {
+                destroy_layer(&target)?;
             }
+            eprintln!("silobox: unpacking {}", &base.digest.hex()[..12]);
             let blob = BufReader::new(File::open(Store::open(&self.0)?.path(&base.digest))?);
-            import_base_layer(open_layer(&base.media_type, blob)?, &partial)?;
-            fs::rename(&partial, &target)?;
+            import_base_layer(open_layer(&base.media_type, blob)?, &target)?;
+            File::create(&ready)?;
         }
         Ok(vec![target])
     }
@@ -118,16 +117,6 @@ impl Home {
                 ExitCode::from(255)
             }
         })
-    }
-}
-
-trait JoinLayers {
-    fn join_layers(&self, name: &str) -> PathBuf;
-}
-
-impl JoinLayers for Path {
-    fn join_layers(&self, name: &str) -> PathBuf {
-        self.join("layers").join(name)
     }
 }
 

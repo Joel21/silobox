@@ -3,9 +3,9 @@
 Containers on Windows without a virtual machine: no Hyper-V, no WSL, no background daemon.
 One Rust binary with a command line that will feel familiar to a Docker user.
 
-> **Early work.** `doctor` checks whether a Windows installation is ready. `pull` and `run` are
-> written for Windows images with a single layer, such as Nano Server, but **no container has been
-> started with them yet**.
+> **Early work.** silobox can download Nano Server and run commands in it. Images with more than one
+> layer do not run yet, and containers have no network. It has only been tried on one PC, which has
+> Hyper-V turned on, so running without it is still to be shown.
 
 ## The idea
 
@@ -13,7 +13,7 @@ One front end (images, layers, command line) over two engines:
 
 | Engine | Runs | How | State |
 |---|---|---|---|
-| `windows` | Windows images (Nano Server, Server Core) | process isolation in the Windows kernel, through the Host Compute Service | next |
+| `windows` | Windows images (Nano Server, Server Core) | process isolation in the Windows kernel, through the Host Compute Service | runs Nano Server |
 | `linux` | Linux x86-64 images | the program's code runs directly on the CPU in a Windows process; its system calls are served by silobox | after the first engine |
 
 In both, the program runs on the host's own kernel and CPU. The aims, in order:
@@ -37,11 +37,23 @@ It reads the Windows build, the `Containers` feature, the host services and the 
 changes nothing. The exit code is 0 when nothing is missing. Without administrator rights the
 HCS API cannot be tested, and `doctor` says so.
 
+Then, from an administrator terminal and with the `Containers` feature on:
+
+```powershell
+.\target\release\silobox.exe run nanoserver:ltsc2025 cmd /c echo hello
+.\target\release\silobox.exe run -i nanoserver:ltsc2025 cmd
+```
+
+The first run downloads the image (194 MB). The container is deleted when its command ends, and
+`run` returns the command's exit code. Everything is kept in `%ProgramData%\silobox`.
+
 ## Roadmap
 
 - [x] `doctor`
-- [ ] Start a process in a Nano Server container through HCS, on a Windows without Hyper-V
-- [ ] `pull`, `run`, `ps`, `exec`, `logs`, `rm`
+- [x] `pull` and `run` for Nano Server through HCS
+- [ ] The same on a Windows without Hyper-V
+- [ ] Images with several layers
+- [ ] `ps`, `exec`, `logs`, `rm`
 - [ ] Volumes, published ports, CPU and memory limits
 - [ ] GPU and network interface access
 - [ ] `build` and Compose
