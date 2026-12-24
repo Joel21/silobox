@@ -57,8 +57,8 @@ jobs:
       - name: Start it
         run: |
           $ErrorActionPreference = 'Stop'
-          New-VM -Name guest -Generation 2 -MemoryStartupBytes 6GB -VHDPath "$env:RUNNER_TEMP\server.vhdx" | Out-Null
-          Set-VMProcessor guest -Count 4 -ExposeVirtualizationExtensions $false
+          New-VM -Name guest -Generation 2 -MemoryStartupBytes 4GB -VHDPath "$env:RUNNER_TEMP\server.vhdx" | Out-Null
+          Set-VMProcessor guest -Count ([Environment]::ProcessorCount) -ExposeVirtualizationExtensions $false
           Start-VM guest
           $who = [pscredential]::new('Administrator', (ConvertTo-SecureString $env:GUEST_PASSWORD -AsPlainText -Force))
           $limit = (Get-Date).AddMinutes(25)
