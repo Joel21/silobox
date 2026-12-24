@@ -4,18 +4,25 @@
 //! code is taken from them.
 
 mod backup;
+mod capture;
 mod compute;
+mod export;
 mod interrupt;
 mod layer;
 mod network;
 mod storage;
+mod terminal;
 mod timing;
 mod win;
 
-pub use compute::{Console, Exit, Folder, Process, ProcessSpec, System};
+pub use capture::Capture;
+pub use compute::{Console, Exit, Folder, Killer, Process, ProcessSpec, Resources, System, Usage};
 pub use interrupt::{catch_interrupts, interrupted};
-pub use layer::import;
-pub use network::{Connection, Port, Protocol, discard_connection};
-pub use storage::{Scratch, destroy_layer, discard_abandoned};
+pub use layer::{Staged, import};
+pub use network::{Connection, Port, Protocol, delete_network, discard_connection};
+pub use storage::{Scratch, destroy_layer, discard_abandoned, unmount_abandoned};
+pub use terminal::{Keys, Terminal};
 pub use timing::mark;
-pub use win::{Error, create_private_dir, enable_layer_privileges, keep_console_private};
+pub use win::{
+    Error, create_private_dir, create_volume_dir, enable_layer_privileges, keep_console_private,
+};

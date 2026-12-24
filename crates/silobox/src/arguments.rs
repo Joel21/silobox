@@ -1,0 +1,657 @@
+//! Reads the command line.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::RangeInclusive;
+use std::path::Path;
+use std::time::Duration;
+
+use silobox_engine_windows::{Folder, Port, Protocol};
+use silobox_oci::Healthcheck;
+
+use crate::builder::Build;
+use crate::container::Request;
+use crate::home::is_name;
+use crate::manage::Exec;
+use crate::record::Restart;
+
+/// The command line cannot be understood.
+#[derive(Debug)]
+pub struct UsageError(pub String);
+
+impl std::fmt::Display for UsageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for UsageError {}
+
+impl From<String> for UsageError {
+    fn from(text: String) -> Self {
+        Self(text)
+    }
+}
+
+/// Options before the first plain word, one at a time. `-it` counts as `-i -t`, and
+/// `--name=x` as `--name x`.
+struct Reader<'a> {
+    rest: &'a [String],
+    /// Letters left of a group.
+    letters: &'a str,
+    /// Value given with `=`.
+    value: Option<&'a str>,
+    option: String,
+}
+
+impl<'a> Reader<'a> {
+    fn new(rest: &'a [String]) -> Self {
+        Self {
+            rest,
+            letters: "",
+            value: None,
+            option: String::new(),
+        }
+    }
+
+    /// The next option, or `None` when the plain words begin.
+    fn next(&mut self) -> Result<Option<String>, UsageError> {
+        if self.value.is_some() {
+            return Err(UsageError(format!("{} takes no value", self.option)));
+        }
+        if let Some(letter) = self.letters.chars().next() {
+            self.letters = &self.letters[letter.len_utf8()..];
+            self.option = format!("-{letter}");
+            return Ok(Some(self.option.clone()));
+        }
+        let Some((first, rest)) = self.rest.split_first() else {
+            return Ok(None);
+        };
+        if !first.starts_with('-') || first == "-" {
+            return Ok(None);
+        }
+        self.rest = rest;
+        if first == "--" {
+            return Ok(None);
+        }
+        if first.starts_with("--") {
+            let (name, value) = match first.split_once('=') {
+                Some((name, value)) => (name, Some(value)),
+                None => (first.as_str(), None),
+            };
+            self.value = value;
+            self.option = name.into();
+        } else {
+            self.letters = &first[1..];
+            return self.next();
+        }
+        Ok(Some(self.option.clone()))
+    }
+
+    /// The value of the option just read.
+    fn value(&mut self) -> Result<&'a str, UsageError> {
+        if let Some(value) = self.value.take() {
+            return Ok(value);
+        }
+        if !self.letters.is_empty() {
+            // As in `-p80:80`.
+            return Ok(std::mem::take(&mut self.letters));
+        }
+        let (value, rest) = self
+            .rest
+            .split_first()
+            .ok_or_else(|| UsageError(format!("{} needs a value", self.option)))?;
+        self.rest = rest;
+        Ok(value)
+    }
+
+    fn unknown(&self) -> UsageError {
+        UsageError(format!("unknown option: {}", self.option))
+    }
+}
+
+/// The options of the simpler commands, which may also come after the names.
+pub struct Options {
+    flags: HashSet<String>,
+    values: HashMap<String, String>,
+    names: Vec<String>,
+}
+
+impl Options {
+    /// Reads `arguments`, where `flags` may appear, and `values` followed by one.
+    pub fn parse(
+        arguments: &[String],
+        flags: &[&str],
+        values: &[&str],
+    ) -> Result<Self, UsageError> {
+        let mut options = Self {
+            flags: HashSet::new(),
+            values: HashMap::new(),
+            names: Vec::new(),
+        };
+        let mut reader = Reader::new(arguments);
+        loop {
+            match reader.next()? {
+                Some(option) if flags.contains(&option.as_str()) => {
+                    options.flags.insert(option);
+                }
+                Some(option) if values.contains(&option.as_str()) => {
+                    let value = reader.value()?.into();
+                    options.values.insert(option, value);
+                }
+                Some(_) => return Err(reader.unknown()),
+                None => match reader.rest.split_first() {
+                    Some((name, rest)) => {
+                        options.names.push(name.clone());
+                        reader.rest = rest;
+                    }
+                    None => return Ok(options),
+                },
+            }
+        }
+    }
+
+    /// Whether a flag was given.
+    pub fn has(&self, flag: &str) -> bool {
+        self.flags.contains(flag)
+    }
+
+    /// The value of an option, if it was given.
+    pub fn value(&self, option: &str) -> Option<&str> {
+        self.values.get(option).map(String::as_str)
+    }
+
+    /// The plain words, if there are as many as they should.
+    pub fn names(&self, count: RangeInclusive<usize>) -> Result<&[String], UsageError> {
+        if self.names.len() < *count.start() {
+            return Err(UsageError("a name is missing".into()));
+        }
+        if let Some(extra) = self.names.get(*count.end()) {
+            return Err(UsageError(format!("not expected: {extra}")));
+        }
+        Ok(&self.names)
+    }
+}
+
+/// What follows `run`.
+#[derive(Debug)]
+pub struct Run {
+    /// Leave it running.
+    pub behind: bool,
+    /// What to run.
+    pub request: Request,
+}
+
+/// Reads what follows `run`.
+pub fn parse_run(arguments: &[String]) -> Result<Run, UsageError> {
+    let mut reader = Reader::new(arguments);
+    let mut request = Request::default();
+    let (mut behind, mut delete) = (false, false);
+    let mut health = Healthcheck::default();
+    while let Some(option) = reader.next()? {
+        let settings = &mut request.settings;
+        match option.as_str() {
+            "-d" | "--detach" => behind = true,
+            "--rm" => delete = true,
+            "-i" | "--interactive" => request.interactive = true,
+            "-t" | "--tty" => request.terminal = true,
+            "--name" => {
+                let name = reader.value()?;
+                if !is_name(name) {
+                    return Err(UsageError(format!("not a name for a container: {name}")));
+                }
+                request.name = Some(name.into());
+            }
+            "-e" | "--env" => add_variable(&mut request.environment, reader.value()?)?,
+            "--env-file" => {
+                let file = reader.value()?;
+                let text = std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
+                add_variables(&mut request.environment, &text)?;
+            }
+            "-u" | "--user" => request.user = Some(reader.value()?.into()),
+            "-w" | "--workdir" => request.directory = Some(reader.value()?.into()),
+            "--entrypoint" => request.entrypoint = Some(vec![reader.value()?.into()]),
+            "--hostname" => settings.host_name = parse_host(reader.value()?)?,
+            "--add-host" => {
+                let text = reader.value()?;
+                let (name, address) = text
+                    .split_once(':')
+                    .ok_or_else(|| format!("not NAME:IP: {text}"))?;
+                let address: std::net::IpAddr = address
+                    .parse()
+                    .map_err(|_| format!("not an address: {address}"))?;
+                settings
+                    .hosts
+                    .push((parse_host(name)?, address.to_string()));
+            }
+            "-v" | "--volume" => settings
+                .resources
+                .folders
+                .push(parse_folder(reader.value()?, None)?),
+            "-p" | "--publish" => settings.ports.push(parse_port(reader.value()?)?),
+            "--network" => {
+                settings.network = match reader.value()? {
+                    "nat" => true,
+                    "none" => false,
+                    other => return Err(UsageError(format!("unknown network: {other}"))),
+                }
+            }
+            "-m" | "--memory" => {
+                settings.resources.memory_mb = Some(parse_memory(reader.value()?)?);
+            }
+            "--cpus" => settings.resources.processor = Some(parse_processors(reader.value()?)?),
+            "--gpus" => match reader.value()? {
+                "all" => settings.resources.gpus = true,
+                other => {
+                    return Err(UsageError(format!("--gpus only takes all, not {other}")));
+                }
+            },
+            "--restart" => settings.restart = parse_restart(reader.value()?)?,
+            "--health-cmd" => health.test = vec!["CMD-SHELL".into(), reader.value()?.into()],
+            "--health-interval" => health.interval = parse_time(reader.value()?)?,
+            "--health-timeout" => health.timeout = parse_time(reader.value()?)?,
+            "--health-start-period" => health.start_period = parse_time(reader.value()?)?,
+            "--health-retries" => {
+                let text = reader.value()?;
+                health.retries = text
+                    .parse()
+                    .map_err(|_| format!("not a number of failures: {text}"))?;
+            }
+            "--no-healthcheck" => request.unchecked = true,
+            _ => return Err(reader.unknown()),
+        }
+    }
+    let Some((image, arguments)) = reader.rest.split_first() else {
+        return Err(UsageError("run needs an image".into()));
+    };
+    request.image.clone_from(image);
+    request.arguments = arguments.into();
+    if !health.test.is_empty() {
+        request.settings.health = Some(health);
+    } else if health != Healthcheck::default() {
+        return Err(UsageError("the health options need --health-cmd".into()));
+    }
+    if !request.settings.network && !request.settings.ports.is_empty() {
+        return Err(UsageError("ports need a network".into()));
+    }
+    if behind && (request.interactive || request.terminal) {
+        return Err(UsageError("-d does not go with -i or -t".into()));
+    }
+    if !behind && request.settings.restart != Restart::No {
+        return Err(UsageError("--restart needs -d".into()));
+    }
+    if behind && delete && request.settings.restart != Restart::No {
+        return Err(UsageError("--restart does not go with --rm".into()));
+    }
+    request.keep = behind && !delete;
+    Ok(Run { behind, request })
+}
+
+/// Reads what follows `exec`.
+pub fn parse_exec(arguments: &[String]) -> Result<Exec, UsageError> {
+    let mut reader = Reader::new(arguments);
+    let mut exec = Exec::default();
+    while let Some(option) = reader.next()? {
+        match option.as_str() {
+            "-i" | "--interactive" => exec.interactive = true,
+            "-t" | "--tty" => exec.terminal = true,
+            "-e" | "--env" => add_variable(&mut exec.environment, reader.value()?)?,
+            "-u" | "--user" => exec.user = Some(reader.value()?.into()),
+            "-w" | "--workdir" => exec.directory = Some(reader.value()?.into()),
+            _ => return Err(reader.unknown()),
+        }
+    }
+    match reader.rest {
+        [container, command @ ..] if !command.is_empty() => {
+            exec.container.clone_from(container);
+            exec.command = command.into();
+            Ok(exec)
+        }
+        _ => Err(UsageError("exec needs a container and a command".into())),
+    }
+}
+
+/// Reads what follows `build`.
+pub fn parse_build(arguments: &[String]) -> Result<Build, UsageError> {
+    let mut reader = Reader::new(arguments);
+    let mut build = Build::default();
+    let mut contexts = Vec::new();
+    loop {
+        let Some(option) = reader.next()? else {
+            match reader.rest.split_first() {
+                Some((context, rest)) => {
+                    contexts.push(context);
+                    reader.rest = rest;
+                    continue;
+                }
+                None => break,
+            }
+        };
+        match option.as_str() {
+            "-t" | "--tag" => build.name = reader.value()?.into(),
+            "-f" | "--file" => build.file = Some(reader.value()?.into()),
+            "--build-arg" => add_variable(&mut build.arguments, reader.value()?)?,
+            "--target" => build.target = Some(reader.value()?.to_lowercase()),
+            "--no-cache" => build.no_cache = true,
+            "--network" => {
+                build.offline = match reader.value()? {
+                    "nat" => false,
+                    "none" => true,
+                    other => return Err(UsageError(format!("unknown network: {other}"))),
+                }
+            }
+            _ => return Err(reader.unknown()),
+        }
+    }
+    let [context] = contexts[..] else {
+        return Err(UsageError("build needs one folder".into()));
+    };
+    build.context = context.into();
+    if build.name.is_empty() {
+        return Err(UsageError("build needs a name: -t NAME".into()));
+    }
+    Ok(build)
+}
+
+/// `NAME=VALUE`, or `NAME` to copy it from here if it is set.
+pub fn add_variable(to: &mut BTreeMap<String, String>, text: &str) -> Result<(), UsageError> {
+    let (name, value) = match text.split_once('=') {
+        Some((name, value)) => (name, Some(value.to_owned())),
+        None => (text, std::env::var(text).ok()),
+    };
+    if name.is_empty() {
+        return Err(UsageError(format!("not NAME=VALUE: {text}")));
+    }
+    if let Some(value) = value {
+        to.insert(name.into(), value);
+    }
+    Ok(())
+}
+
+/// Variables one per line, with empty lines and lines that start with `#` left out.
+pub fn add_variables(to: &mut BTreeMap<String, String>, text: &str) -> Result<(), UsageError> {
+    text.trim_start_matches('\u{feff}')
+        .lines()
+        .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
+        .try_for_each(|line| add_variable(to, line))
+}
+
+fn parse_host(text: &str) -> Result<String, UsageError> {
+    if is_name(text) {
+        Ok(text.into())
+    } else {
+        Err(UsageError(format!("not a name for a computer: {text}")))
+    }
+}
+
+/// Reads `FOLDER:PATH` or `VOLUME:PATH`, with `:ro` after it to make it read-only. A relative
+/// folder starts at `base`, or at the current directory. A volume keeps its bare name.
+pub fn parse_folder(text: &str, base: Option<&Path>) -> Result<Folder, UsageError> {
+    let (paths, read_only) = match text.strip_suffix(":ro") {
+        Some(paths) => (paths, true),
+        None => (text.strip_suffix(":rw").unwrap_or(text), false),
+    };
+    // The container's path starts at the last drive letter, so the colon before it separates.
+    let (host, container) = paths
+        .rfind(":\\")
+        .max(paths.rfind(":/"))
+        .and_then(|colon| colon.checked_sub(2))
+        .filter(|&separator| paths.as_bytes()[separator] == b':')
+        .map(|separator| (&paths[..separator], &paths[separator + 1..]))
+        .filter(|(host, container)| {
+            !host.is_empty() && container.as_bytes()[0].is_ascii_alphabetic() && container.len() > 3
+        })
+        .ok_or_else(|| format!(r"not FOLDER:C:\PATH: {text}"))?;
+    let host_path = if is_name(host) {
+        host.into()
+    } else {
+        let joined = base.unwrap_or(Path::new("")).join(host);
+        let host = std::path::absolute(&joined).map_err(|e| format!("{host}: {e}"))?;
+        if !host.is_dir() {
+            return Err(UsageError(format!("{}: not a folder", host.display())));
+        }
+        host.to_str()
+            .ok_or_else(|| UsageError("the folder's name is not valid Unicode".into()))?
+            .into()
+    };
+    Ok(Folder {
+        host_path,
+        container_path: container.replace('/', "\\"),
+        read_only,
+    })
+}
+
+/// Reads `HOST:CONTAINER`, with `/tcp` or `/udp` after it.
+pub fn parse_port(text: &str) -> Result<Port, UsageError> {
+    let (ports, protocol) = match text.split_once('/') {
+        None => (text, Protocol::Tcp),
+        Some((ports, "tcp")) => (ports, Protocol::Tcp),
+        Some((ports, "udp")) => (ports, Protocol::Udp),
+        Some(_) => return Err(UsageError(format!("unknown protocol: {text}"))),
+    };
+    let number = |text: &str| text.parse::<u16>().ok().filter(|&n| n != 0);
+    ports
+        .split_once(':')
+        .and_then(|(host, container)| {
+            Some(Port {
+                host: number(host)?,
+                container: number(container)?,
+                protocol,
+            })
+        })
+        .ok_or_else(|| UsageError(format!("not HOST:CONTAINER: {text}")))
+}
+
+/// Reads a size such as `512m` into MB. A plain number is bytes, as in Docker.
+pub fn parse_memory(text: &str) -> Result<u64, UsageError> {
+    let lower = text.to_ascii_lowercase();
+    let short = lower
+        .strip_suffix("ib")
+        .or(lower.strip_suffix('b'))
+        .unwrap_or(&lower);
+    let (number, unit) = match short.char_indices().next_back() {
+        Some((i, 'k')) => (&short[..i], 1 << 10),
+        Some((i, 'm')) => (&short[..i], 1 << 20),
+        Some((i, 'g')) => (&short[..i], 1 << 30),
+        _ => (short, 1),
+    };
+    number
+        .parse::<u64>()
+        .ok()
+        .and_then(|n| n.checked_mul(unit))
+        .map(|bytes| bytes >> 20)
+        .filter(|&mb| mb > 0)
+        .ok_or_else(|| UsageError(format!("not an amount of memory of at least 1m: {text}")))
+}
+
+/// Reads a number of processors into hundredths of a percent of those of this computer.
+pub fn parse_processors(text: &str) -> Result<u32, UsageError> {
+    let all = std::thread::available_parallelism().map_or(1, |n| n.get()) as f64;
+    text.parse::<f64>()
+        .ok()
+        .filter(|n| *n > 0.0 && *n <= all)
+        .map(|n| ((n * 10_000.0 / all).round() as u32).max(1))
+        .ok_or_else(|| UsageError(format!("not a number of processors up to {all}: {text}")))
+}
+
+/// Reads a restart policy.
+pub fn parse_restart(text: &str) -> Result<Restart, UsageError> {
+    Ok(match text.split_once(':') {
+        None if text == "no" => Restart::No,
+        // silobox has nothing that starts containers with Windows, so they mean the same.
+        None if text == "always" || text == "unless-stopped" => Restart::Always,
+        None if text == "on-failure" => Restart::OnFailure(None),
+        Some(("on-failure", times)) => Restart::OnFailure(Some(
+            times
+                .parse()
+                .map_err(|_| format!("not a number of times: {times}"))?,
+        )),
+        _ => return Err(UsageError(format!("unknown restart policy: {text}"))),
+    })
+}
+
+/// Reads a time such as `1m30s` into nanoseconds.
+pub fn parse_time(text: &str) -> Result<u64, UsageError> {
+    let wrong = || UsageError(format!("not a time such as 30s: {text}"));
+    let mut rest = text;
+    let mut total = Duration::ZERO;
+    while !rest.is_empty() {
+        let digits = rest
+            .find(|c: char| !c.is_ascii_digit())
+            .filter(|&i| i > 0)
+            .ok_or_else(wrong)?;
+        let number: u64 = rest[..digits].parse().map_err(|_| wrong())?;
+        let end = rest[digits..]
+            .find(|c: char| c.is_ascii_digit())
+            .map_or(rest.len(), |i| digits + i);
+        total += match &rest[digits..end] {
+            "ms" => Duration::from_millis(number),
+            "s" => Duration::from_secs(number),
+            "m" => Duration::from_secs(number.checked_mul(60).ok_or_else(wrong)?),
+            "h" => Duration::from_secs(number.checked_mul(3600).ok_or_else(wrong)?),
+            _ => return Err(wrong()),
+        };
+        rest = &rest[end..];
+    }
+    u64::try_from(total.as_nanos()).map_err(|_| wrong())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(line: &str) -> Vec<String> {
+        line.split(' ').map(Into::into).collect()
+    }
+
+    #[test]
+    fn options_end_at_the_image() {
+        let line = args("-it -p 8080:80 -p53:53/udp --user=me image cmd -p x");
+        let request = parse_run(&line).unwrap().request;
+        assert!(request.interactive && request.terminal && request.settings.network);
+        assert_eq!(request.settings.ports.len(), 2);
+        assert_eq!(request.settings.ports[1].protocol, Protocol::Udp);
+        assert_eq!(request.user.as_deref(), Some("me"));
+        assert_eq!(request.image, "image");
+        assert_eq!(request.arguments, args("cmd -p x"));
+    }
+
+    #[test]
+    fn only_a_container_left_alone_is_kept() {
+        let keep = |line: &str| parse_run(&args(line)).unwrap().request.keep;
+        assert!(keep("-d image"));
+        assert!(!keep("-d --rm image") && !keep("image") && !keep("--rm image"));
+    }
+
+    #[test]
+    fn exec_leaves_the_command_alone() {
+        let exec = parse_exec(&args("-i web cmd -i")).unwrap();
+        assert!(exec.interactive && !exec.terminal);
+        assert_eq!((&*exec.container, exec.command), ("web", args("cmd -i")));
+        assert!(parse_exec(&args("web")).is_err());
+    }
+
+    #[test]
+    fn build_needs_a_name_and_a_folder() {
+        let build = parse_build(&args("-t x . --build-arg A=1 --no-cache")).unwrap();
+        assert_eq!((&*build.name, build.context.to_str()), ("x", Some(".")));
+        assert_eq!(build.arguments["A"], "1");
+        assert!(build.no_cache);
+        for bad in ["-t x", ".", "-t x . ."] {
+            assert!(parse_build(&args(bad)).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn simple_commands_take_options_anywhere() {
+        let options = Options::parse(&args("a -f b -t 5"), &["-f"], &["-t"]).unwrap();
+        assert!(options.has("-f"));
+        assert_eq!(options.value("-t"), Some("5"));
+        assert_eq!(options.names(1..=2).unwrap(), args("a b"));
+        assert!(options.names(0..=1).is_err() && options.names(3..=3).is_err());
+        assert!(Options::parse(&args("-x"), &["-f"], &[]).is_err());
+        assert!(Options::parse(&args("--f=1"), &["--f"], &[]).is_err());
+    }
+
+    #[test]
+    fn folders_are_split_at_the_right_colon() {
+        let folder = parse_folder(r"C:\Windows:C:\data:ro", None).unwrap();
+        assert_eq!(folder.host_path, r"C:\Windows");
+        assert_eq!(folder.container_path, r"C:\data");
+        assert!(folder.read_only);
+        // Relative to the current directory, or to another.
+        let folder = parse_folder(r".\src:D:\a\b", None).unwrap();
+        assert!(folder.host_path.ends_with(r"\src") && !folder.read_only);
+        let base = Path::new(r"C:\Windows");
+        let folder = parse_folder("./System32:C:/x/y", Some(base)).unwrap();
+        assert_eq!(folder.host_path, r"C:\Windows\System32");
+        assert_eq!(folder.container_path, r"C:\x\y");
+        // A bare name is a volume.
+        let folder = parse_folder(r"data:C:\data", None).unwrap();
+        assert_eq!(folder.host_path, "data");
+        for bad in [
+            r"C:\Windows",
+            r"C:\Windows:data",
+            r"C:\Windows:C:\",
+            r":C:\data",
+            r"C:\no such folder:C:\data",
+            "",
+        ] {
+            assert!(parse_folder(bad, None).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn amounts_are_read() {
+        assert_eq!(parse_memory("512m").unwrap(), 512);
+        assert_eq!(parse_memory("2GiB").unwrap(), 2048);
+        assert_eq!(parse_memory("1048576").unwrap(), 1);
+        assert_eq!(parse_time("1m30s").unwrap(), 90_000_000_000);
+        assert_eq!(parse_time("500ms").unwrap(), 500_000_000);
+        for bad in ["", "5", "s", "5x", "-1s", "99999999999999999999h"] {
+            assert!(parse_time(bad).is_err() || bad.is_empty(), "{bad}");
+            assert!(parse_memory(bad).is_err(), "{bad}");
+        }
+        let all = std::thread::available_parallelism().unwrap().get();
+        assert_eq!(parse_processors(&all.to_string()).unwrap(), 10_000);
+        assert!(parse_processors("0").is_err() && parse_processors("99999").is_err());
+        assert_eq!(
+            parse_restart("on-failure:3").unwrap(),
+            Restart::OnFailure(Some(3))
+        );
+    }
+
+    #[test]
+    fn variables_are_read_from_a_file() {
+        let mut variables = BTreeMap::new();
+        add_variables(&mut variables, "\u{feff}A=1\r\n# no\n\nB=x=y\n").unwrap();
+        assert_eq!(variables.len(), 2);
+        assert_eq!(variables["B"], "x=y");
+        assert!(add_variable(&mut variables, "=x").is_err());
+    }
+
+    #[test]
+    fn wrong_options_are_refused() {
+        for bad in [
+            "-i",
+            "-p",
+            "-x image",
+            "-p 80 image",
+            "-p 0:80 image",
+            "-p 1:70000 image",
+            "-p 1:1/x image",
+            "--network lan image",
+            "--gpus 1 image",
+            "--network none -p 1:1 image",
+            "-dt image",
+            "--restart always image",
+            "-d --rm --restart always image",
+            "--name a/b image",
+            "--add-host a:b image",
+            "--add-host a&b:1.1.1.1 image",
+            "--health-retries 3 image",
+            "--rm=1 image",
+        ] {
+            assert!(parse_run(&args(bad)).is_err(), "{bad}");
+        }
+    }
+}

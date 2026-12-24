@@ -1,223 +1,386 @@
-//! `silobox run` for Windows images.
+//! Makes containers, and looks after each while it runs.
 
 use std::collections::BTreeMap;
-use std::fs::{self, File};
-use std::io::{self, BufReader, Read, Write};
-use std::os::windows::fs::OpenOptionsExt;
+use std::collections::hash_map::RandomState;
+use std::fs;
+use std::hash::BuildHasher;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::process::{Child, Command, ExitCode, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
-use flate2::read::GzDecoder;
 use silobox_engine_windows::{
-    Connection, Exit, Folder, Port, Process, ProcessSpec, Scratch, System, catch_interrupts,
-    create_private_dir, destroy_layer, discard_abandoned, discard_connection,
-    enable_layer_privileges, import, interrupted, keep_console_private, mark,
+    Connection, Exit, ProcessSpec, Scratch, System, Terminal, catch_interrupts, interrupted,
+    keep_console_private, mark,
 };
-use silobox_host::Host;
-use silobox_oci::{Digest, Image, Platform, Reference, Registry, RunConfig, Store};
+use silobox_oci::{Healthcheck, Image, Reference, RunConfig};
 
 use crate::Failure;
+use crate::attach::{Output, attend};
+use crate::home::{Home, is_name, lock_container, number};
+use crate::log::Log;
+use crate::quote;
+use crate::record::{Health, Record, Restart, Settings, State, Status, now};
 
-/// How to run a container.
-#[derive(Debug, PartialEq)]
-pub struct RunOptions {
+/// The user that can change anything inside a container.
+pub const ADMINISTRATOR: &str = "ContainerAdministrator";
+
+/// What to run, as the user asks for it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Request {
+    /// The image.
+    pub image: String,
+    /// Replaces the default arguments of the image, if there are any.
+    pub arguments: Vec<String>,
+    /// Replaces the program of the image.
+    pub entrypoint: Option<Vec<String>>,
+    /// Name of the container.
+    pub name: Option<String>,
     /// Pass input on.
     pub interactive: bool,
-    /// Connect it to the network.
-    pub network: bool,
-    /// Ports to publish.
-    pub ports: Vec<Port>,
-    /// Folders of the host to share with it.
-    pub folders: Vec<Folder>,
-    /// Share the graphics cards with it.
-    pub gpus: bool,
+    /// Give it a terminal.
+    pub terminal: bool,
+    /// Keep it when its program ends.
+    pub keep: bool,
     /// User to run as, instead of the image's.
     pub user: Option<String>,
+    /// Directory to start in, instead of the image's.
+    pub directory: Option<String>,
+    /// Variables added to those of the image.
+    pub environment: BTreeMap<String, String>,
+    /// How to make it. Folders with a relative path are volumes, by name.
+    pub settings: Settings,
+    /// Do not check its health, even if the image says how.
+    pub unchecked: bool,
+    /// See [`Record::recipe`].
+    pub recipe: Option<String>,
 }
 
-impl Default for RunOptions {
+impl Default for Request {
     fn default() -> Self {
         Self {
+            image: String::new(),
+            arguments: Vec::new(),
+            entrypoint: None,
+            name: None,
             interactive: false,
-            network: true,
-            ports: Vec::new(),
-            folders: Vec::new(),
-            gpus: false,
+            terminal: false,
+            keep: false,
             user: None,
+            directory: None,
+            environment: BTreeMap::new(),
+            settings: Settings {
+                network: true,
+                ..Settings::default()
+            },
+            unchecked: false,
+            recipe: None,
         }
     }
 }
 
-/// Where silobox keeps everything.
-pub struct Home(PathBuf);
-
 impl Home {
-    /// `%ProgramData%\silobox`, closed to other users.
-    pub fn open() -> Result<Self, Failure> {
-        let base = std::env::var_os("ProgramData").ok_or("ProgramData is not set")?;
-        let root = PathBuf::from(base).join("silobox");
-        // Also the check for administrator rights, before anything is downloaded.
-        enable_layer_privileges()?;
-        create_private_dir(&root)?;
-        for name in ["layers", "containers"] {
-            fs::create_dir_all(root.join(name))?;
-        }
-        Ok(Self(root))
-    }
-
-    /// Downloads what is missing of an image.
-    pub fn pull(&self, reference: &Reference) -> Result<Image, Failure> {
-        let platform = Platform {
-            os: "windows".into(),
-            architecture: match std::env::consts::ARCH {
-                "x86_64" => "amd64",
-                "aarch64" => "arm64",
-                other => other,
-            }
-            .into(),
-            max_build: Some(Host::build_number()),
-        };
-        let store = Store::open(&self.0)?;
-        Ok(Registry::new().pull(reference, &platform, &store, |layer| {
-            eprintln!(
-                "silobox: downloading {} ({} MB)",
-                &layer.digest.hex()[..12],
-                layer.size / 1_000_000
-            );
-        })?)
-    }
-
-    /// Held while layers are unpacked or leftovers deleted, by one silobox at a time.
-    fn lock(&self) -> Result<File, Failure> {
-        let file = File::create(self.0.join("lock"))?;
-        file.lock()?;
-        Ok(file)
-    }
-
-    /// Directories of the image's layers, nearest first, unpacking what is missing.
-    fn layers(&self, image: &Image) -> Result<Vec<PathBuf>, Failure> {
-        let _lock = self.lock()?;
-        let store = Store::open(&self.0)?;
-        let mut nearest_first: Vec<PathBuf> = Vec::new();
-        let mut parent: Option<Digest> = None;
-        for layer in &image.manifest.layers {
-            let id = match &parent {
-                Some(parent) => layer.digest.on(parent),
-                None => layer.digest.clone(),
-            };
-            let target = self.0.join("layers").join(id.hex());
-            // A layer cannot be unpacked elsewhere and renamed: Windows writes the absolute
-            // path of one of its virtual disks into another. So a mark beside it says it is
-            // whole.
-            let ready = target.with_extension("ready");
-            if !ready.is_file() {
-                if target.is_dir() {
-                    destroy_layer(&target)?;
-                }
-                eprintln!("silobox: unpacking {}", &layer.digest.hex()[..12]);
-                let blob = BufReader::new(File::open(store.path(&layer.digest))?);
-                import(
-                    open_layer(&layer.media_type, blob)?,
-                    &target,
-                    &nearest_first,
-                )?;
-                File::create(&ready)?;
-            }
-            nearest_first.insert(0, target);
-            parent = Some(id);
-        }
-        if nearest_first.is_empty() {
-            return Err("the image has no layers".into());
-        }
-        Ok(nearest_first)
-    }
-
-    /// Deletes a container once its silobox lets go of it.
-    pub fn discard(&self, id: &str) -> Result<(), Failure> {
-        if id.len() != 32 {
-            return Err("not a container".into());
-        }
-        number(id)?;
-        let path = self.0.join("containers").join(id);
-        let limit = Instant::now() + Duration::from_secs(10);
-        let _lock = loop {
-            match lock_container(&path) {
-                Err(_) if Instant::now() < limit => thread::sleep(Duration::from_millis(10)),
-                lock => break lock?,
-            }
-        };
-        // Another silobox may have been faster.
-        if path.is_dir() {
-            discard(&path)?;
-        }
-        Ok(())
-    }
-
-    /// Deletes the containers whose silobox was killed. A living one keeps its lock open.
-    fn sweep(&self) -> Result<(), Failure> {
-        let _lock = self.lock()?;
-        for entry in fs::read_dir(self.0.join("containers"))? {
-            let path = entry?.path();
-            if !path.is_dir() {
-                // A lock; this fails if it is in use.
-                let _ = fs::remove_file(&path);
-                continue;
-            }
-            if let Ok(_lock) = lock_container(&path)
-                && let Err(e) = discard(&path)
-            {
-                eprintln!("silobox: deleting an abandoned container: {e}");
-            }
-        }
-        Ok(())
-    }
-
     /// Runs a container to its end, with the terminal attached.
-    pub fn run(
-        &self,
-        reference: &Reference,
-        arguments: &[String],
-        options: &RunOptions,
-    ) -> Result<ExitCode, Failure> {
-        mark("setup");
-        let image = match Store::open(&self.0)?.image(reference)? {
-            Some(image) => image,
-            None => self.pull(reference)?,
+    pub fn run(&self, request: &Request) -> Result<ExitCode, Failure> {
+        let using = self.using()?;
+        let record = self.prepare(request)?;
+        catch_interrupts()?;
+        // Taken before anything else, so that nobody takes the container for an abandoned one.
+        let _lock = lock_container(&self.container(&record.id))?;
+        self.register(&record)?;
+        drop(using);
+        let id = record.id.clone();
+        let result = self.run_registered(record, request.terminal);
+        if result.is_err() || self.container(&id).with_extension("json").exists() {
+            // If the container is still there, somebody else is on it.
+            if !self.container(&id).is_dir() {
+                self.discard(&id)?;
+            }
+        }
+        result
+    }
+
+    fn run_registered(&self, record: Record, terminal: bool) -> Result<ExitCode, Failure> {
+        let terminal = terminal.then(Terminal::take).transpose()?;
+        let id = record.id.clone();
+        let quick = record.settings.ports.is_empty();
+        let scratch = Scratch::create(&self.container(&id), &record.layers)?;
+        let session = Session::new(self, record, Output::Here, terminal);
+        let turn = session.turn(&scratch)?;
+        if turn.stopped && interrupted() {
+            // What a shell reports for Ctrl+C.
+            return Ok(ExitCode::from(130));
+        }
+        // Windows takes over a second to take a network adapter away. Nobody needs to wait for
+        // that, except for a published port to be free again.
+        if quick && !turn.stopped && start_hidden(&["discard", &id]).is_ok() {
+            turn.system.leave();
+            if let Some(connection) = turn.connection {
+                connection.leave();
+            }
+            scratch.leave();
+            mark("leave");
+        }
+        Ok(exit_code(turn.exit))
+    }
+
+    /// Starts a container that goes on by itself, and returns its identifier once its program
+    /// is running.
+    pub fn run_behind(&self, request: &Request) -> Result<String, Failure> {
+        let _using = self.using()?;
+        let record = self.prepare(request)?;
+        self.register(&record)?;
+        let started = self.start_behind(&record.id);
+        if started.is_err() {
+            let path = self.container(&record.id);
+            if let Ok(_lock) = lock_container(&path) {
+                self.discard(&record.id)?;
+            }
+        }
+        started?;
+        Ok(record.id)
+    }
+
+    /// Starts again a container that has ended.
+    pub fn start(&self, record: &Record) -> Result<(), Failure> {
+        let path = self.container(&record.id);
+        if self.is_going_on(record)? {
+            return Ok(());
+        }
+        let _ = fs::remove_file(path.with_extension("stop"));
+        Record {
+            state: State::default(),
+            ..record.clone()
+        }
+        .save(&path)?;
+        self.start_behind(&record.id)
+    }
+
+    fn start_behind(&self, id: &str) -> Result<(), Failure> {
+        let mut child = start_hidden(&["supervise", id])?;
+        let path = self.container(id);
+        loop {
+            let ended = child.try_wait()?;
+            match Record::load(&path)? {
+                Some(record) => {
+                    if let Some(error) = record.state.error {
+                        // It must let go of the container first.
+                        child.wait()?;
+                        return Err(error.into());
+                    }
+                    if record.state.status != Status::Created {
+                        return Ok(());
+                    }
+                }
+                // Already over, and not to be kept.
+                None => return Ok(()),
+            }
+            if let Some(status) = ended {
+                return Err(format!("the container's own silobox ended with {status}").into());
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Looks after the container `id` until it ends for good.
+    pub fn supervise(&self, id: &str) -> Result<(), Failure> {
+        number(id)?;
+        let path = self.container(id);
+        let _lock = lock_container(&path)?;
+        let record = Record::load(&path)?.ok_or("no such container")?;
+        catch_interrupts()?;
+        let keep = record.keep;
+        let log = Output::Log(Arc::new(Log::open(&path.with_extension("log"))?));
+        let session = Session::new(self, record, log, None);
+        if let Err(error) = self.supervise_session(&session) {
+            session.change(|state| {
+                state.status = Status::Exited;
+                state.finished = Some(now());
+                state.error = Some(error.to_string());
+            })?;
+            // Left for whoever is waiting to know, or for the next `run` to delete.
+            return Err(error);
+        }
+        if !keep {
+            self.discard(id)?;
+        }
+        Ok(())
+    }
+
+    fn supervise_session(&self, session: &Session) -> Result<(), Failure> {
+        let (id, layers, keep) = {
+            let record = session.record();
+            (record.id.clone(), record.layers.clone(), record.keep)
         };
+        let mut scratch = if session.path.is_dir() {
+            self.recover(&id)?;
+            Scratch::open(&session.path, &layers)?
+        } else {
+            Scratch::create(&session.path, &layers)?
+        };
+        if keep {
+            scratch.keep();
+        }
+        let mut wait = FIRST_WAIT;
+        loop {
+            let began = Instant::now();
+            let turn = session.turn(&scratch)?;
+            let again = {
+                let record = session.record();
+                !turn.stopped
+                    && match record.settings.restart {
+                        Restart::No => false,
+                        Restart::Always => true,
+                        Restart::OnFailure(limit) => {
+                            turn.exit.code != 0
+                                && limit.is_none_or(|limit| record.state.restarts < limit)
+                        }
+                    }
+            };
+            // The next turn needs the ports free.
+            drop(turn);
+            if !again {
+                break;
+            }
+            if began.elapsed() > Duration::from_secs(10) {
+                wait = FIRST_WAIT;
+            }
+            session.change(|state| state.status = Status::Restarting)?;
+            let until = Instant::now() + wait;
+            while Instant::now() < until && !session.stop_asked() {
+                thread::sleep(Duration::from_millis(50));
+            }
+            if session.stop_asked() {
+                break;
+            }
+            wait = (wait * 2).min(Duration::from_secs(60));
+            session.change(|state| state.restarts += 1)?;
+        }
+        session.change(|state| state.status = Status::Exited)
+    }
+
+    /// Works out how to run what is asked, with the image and its layers in place.
+    fn prepare(&self, request: &Request) -> Result<Record, Failure> {
+        mark("setup");
+        let reference: Reference = request.image.parse()?;
+        let image = self.image(&reference)?;
         mark("image");
-        let parents = self.layers(&image)?;
+        let layers = self.layers(&image.manifest.layers)?;
         mark("layers");
         self.sweep()?;
         mark("sweep");
-        let id = new_id();
-        let mut spec = process_spec(&image.config.config, arguments, options.interactive)?;
-        if let Some(user) = &options.user {
-            spec.user.clone_from(user);
+        let mut record = record(request, &image)?;
+        record.image = reference.to_string();
+        record.layers = layers;
+        for folder in &mut record.settings.resources.folders {
+            if !Path::new(&folder.host_path).is_absolute() {
+                folder.host_path = self
+                    .volume(&folder.host_path)?
+                    .into_os_string()
+                    .into_string()
+                    .map_err(|_| "the path of the volume is not valid Unicode")?;
+            }
         }
-        let path = self.0.join("containers").join(&id);
-        catch_interrupts()?;
+        Ok(record)
+    }
 
+    /// Writes the container down, if nobody has its name.
+    fn register(&self, record: &Record) -> Result<(), Failure> {
+        let _lock = self.lock()?;
+        if let Some(name) = &record.name
+            && self
+                .records()?
+                .iter()
+                .any(|r| r.name.as_ref() == Some(name) && !r.is_leaving())
+        {
+            return Err(format!("there is already a container called {name}").into());
+        }
+        record.save(&self.container(&record.id))
+    }
+
+    /// Addresses of the containers of `group` that are running, with each of their names.
+    fn group(&self, group: &str) -> Result<Vec<(String, String)>, Failure> {
+        let mut hosts = Vec::new();
+        for record in self.records()? {
+            if record.settings.group.as_deref() == Some(group)
+                && let Some(address) = record.state.address
+            {
+                for name in record.settings.aliases {
+                    hosts.push((name, address.clone()));
+                }
+            }
+        }
+        Ok(hosts)
+    }
+}
+
+/// Time before a program that ended is started again. It doubles each time.
+const FIRST_WAIT: Duration = Duration::from_millis(100);
+
+/// A container being looked after by this process.
+struct Session<'a> {
+    home: &'a Home,
+    path: PathBuf,
+    record: Mutex<Record>,
+    output: Output,
+    terminal: Option<Terminal>,
+}
+
+/// One run of the program of a container, just ended. Dropped in this order.
+struct Turn {
+    system: System,
+    connection: Option<Connection>,
+    exit: Exit,
+    stopped: bool,
+}
+
+impl<'a> Session<'a> {
+    fn new(home: &'a Home, record: Record, output: Output, terminal: Option<Terminal>) -> Self {
+        Self {
+            home,
+            path: home.container(&record.id),
+            record: Mutex::new(record),
+            output,
+            terminal,
+        }
+    }
+
+    fn record(&self) -> MutexGuard<'_, Record> {
+        self.record.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Changes the state and writes it down.
+    fn change(&self, f: impl FnOnce(&mut State)) -> Result<(), Failure> {
+        let mut record = self.record();
+        f(&mut record.state);
+        record.save(&self.path)
+    }
+
+    fn stop_asked(&self) -> bool {
+        interrupted() || self.path.with_extension("stop").exists()
+    }
+
+    /// Runs the program of the container once, to its end.
+    fn turn(&self, scratch: &Scratch) -> Result<Turn, Failure> {
+        let record = self.record().clone();
+        let settings = &record.settings;
         // Declared in this order so that they are dropped in the opposite one.
-        let _lock = lock_container(&path)?;
-        let scratch = Scratch::create(&path, &parents)?;
-        let connection = if options.network {
+        let connection = if settings.network {
             // The network is shared, and created by the first that needs it.
-            let _lock = self.lock()?;
-            Some(Connection::new(number(&id)?, &options.ports)?)
+            let _lock = self.home.lock()?;
+            Some(Connection::new(number(&record.id)?, &settings.ports)?)
         } else {
             None
         };
         let system = System::create(
-            &id,
-            &id[..12],
-            &scratch,
+            &record.id,
+            &settings.host_name,
+            scratch,
             connection.as_ref(),
-            &options.folders,
-            options.gpus,
+            &settings.resources,
         )?;
         thread::scope(|scope| {
             let attached = connection.as_ref().map(|c| scope.spawn(|| c.attach()));
@@ -229,267 +392,471 @@ impl Home {
             }
         })?;
         mark("attached");
-        let mut process = system.spawn(&spec)?;
+        let address = connection.as_ref().map(|c| c.address()).transpose()?;
+        if let Some(address) = address {
+            // Written down already, for the others of its group.
+            self.record().state.address = Some(address.to_string());
+        }
+        let hosts = self.hosts()?;
+        if !hosts.is_empty() {
+            write_hosts(&system, &hosts)?;
+        }
 
-        if let Some(mut stdin) = process.console.stdin.take() {
-            // Not waited for: it may be reading a terminal nobody writes to any more.
-            thread::spawn(move || forward(&mut io::stdin(), &mut stdin, &AtomicU64::new(0)));
+        let mut spec = record.process.clone();
+        if self.terminal.is_some() {
+            spec.console_size = Terminal::size();
         }
-        let (stdout, stderr) = (process.console.stdout.take(), process.console.stderr.take());
-        let steps = [AtomicU64::new(0), AtomicU64::new(0)];
-        let exit = thread::scope(|scope| {
-            let [out, err] = &steps;
-            let readers = [
-                stdout.map(|mut p| scope.spawn(move || forward(&mut p, &mut io::stdout(), out))),
-                stderr.map(|mut p| scope.spawn(move || forward(&mut p, &mut io::stderr(), err))),
-            ];
-            let exit = wait(&process);
-            mark("process");
-            // The rest of the output is still on its way. If nothing comes for a while, it is
-            // a process left behind that keeps the pipes open.
-            let mut seen = [0, 0];
-            let mut limit = Instant::now() + Duration::from_secs(2);
-            while matches!(exit, Ok(Some(_)))
-                && !interrupted()
-                && Instant::now() < limit
-                && readers.iter().flatten().any(|r| !r.is_finished())
-            {
-                let now = [0, 1].map(|i| steps[i].load(Ordering::Relaxed));
-                if now != seen || now.iter().any(|n| n % 2 == 1) {
-                    seen = now;
-                    limit = Instant::now() + Duration::from_secs(2);
-                }
-                thread::sleep(Duration::from_millis(1));
-            }
-            mark("output");
-            if !matches!(exit, Ok(Some(_))) || readers.iter().flatten().any(|r| !r.is_finished()) {
-                // This closes the pipes, and with them the readers.
-                system.terminate();
-            }
-            exit
+        let mut process = system.spawn(&spec)?;
+        let health = settings.health.as_ref();
+        self.change(|state| {
+            state.status = Status::Running;
+            state.pid = Some(process.id);
+            state.started = Some(now());
+            state.finished = None;
+            state.exit_code = None;
+            state.health = health.map(|_| Health::Starting);
         })?;
-        let Some(exit) = exit else {
-            // What a shell reports for Ctrl+C.
-            return Ok(ExitCode::from(130));
+
+        let over = AtomicBool::new(false);
+        let mut stopped = false;
+        let result = thread::scope(|scope| {
+            if let Some(health) = health {
+                scope.spawn(|| self.check_health(&system, health, &over));
+            }
+            if settings.group.is_some() {
+                scope.spawn(|| self.follow_group(&system, hosts, &over));
+            }
+            let result = attend(
+                &mut process,
+                &self.output,
+                self.terminal.as_ref(),
+                || self.stop_asked(),
+                || {
+                    stopped = true;
+                    self.stop(&system);
+                },
+            );
+            over.store(true, Ordering::Relaxed);
+            result
+        });
+        mark("process");
+        let (exit, whole) = match result {
+            Ok(end) => end,
+            Err(e) => {
+                system.terminate();
+                return Err(e);
+            }
         };
-        // Windows takes over a second to take a network adapter away. Nobody needs to wait for
-        // that, except for a published port to be free again.
-        if options.ports.is_empty() && discard_later(&id).is_ok() {
-            system.leave();
-            if let Some(connection) = connection {
-                connection.leave();
-            }
-            scratch.leave();
-            mark("leave");
+        if !whole {
+            // This closes the pipes, and with them the readers.
+            system.terminate();
         }
-        // A Windows exit code has 32 bits; what does not fit in 8 is still a failure.
-        Ok(match u8::try_from(exit.code) {
-            Ok(code) => code.into(),
-            Err(_) => {
-                eprintln!("silobox: exit code {:#x}", exit.code);
-                ExitCode::from(255)
-            }
+        self.change(|state| {
+            state.status = Status::Exited;
+            state.finished = Some(now());
+            state.exit_code = Some(exit.code);
+            state.pid = None;
+            state.address = None;
+            state.health = None;
+        })?;
+        Ok(Turn {
+            system,
+            connection,
+            exit,
+            stopped: stopped || self.stop_asked(),
         })
     }
-}
 
-/// Starts a silobox that deletes the container `id` as soon as this one ends. If something
-/// stops it, the next `run` deletes what is left.
-fn discard_later(id: &str) -> io::Result<()> {
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    keep_console_private();
-    Command::new(std::env::current_exe()?)
-        .args(["discard", id])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()?;
-    Ok(())
-}
-
-/// Deletes an abandoned container. It may still be stopping, and then it cannot be deleted yet.
-fn discard(path: &Path) -> Result<(), Failure> {
-    let id = path.file_name().and_then(|n| n.to_str()).map(number);
-    let limit = Instant::now() + Duration::from_secs(10);
-    loop {
-        let result = match id {
-            Some(Ok(id)) => discard_connection(id),
-            _ => Ok(()),
+    /// Ends what runs in the container: at once after Ctrl+C, and otherwise giving it the time
+    /// that the request says.
+    fn stop(&self, system: &System) {
+        let seconds = fs::read_to_string(self.path.with_extension("stop"))
+            .ok()
+            .and_then(|text| text.trim().parse().ok())
+            .unwrap_or(0);
+        if interrupted() || seconds == 0 || system.shut_down(Duration::from_secs(seconds)).is_err()
+        {
+            system.terminate();
         }
-        .and_then(|()| discard_abandoned(path));
-        match result {
-            Err(_) if Instant::now() < limit => thread::sleep(Duration::from_millis(50)),
-            result => return Ok(result?),
+    }
+
+    /// The names the container has to know, with their addresses.
+    fn hosts(&self) -> Result<Vec<(String, String)>, Failure> {
+        let (mut hosts, group, own) = {
+            let record = self.record();
+            let settings = &record.settings;
+            let own = settings
+                .aliases
+                .iter()
+                .cloned()
+                .zip(std::iter::repeat_with(|| {
+                    record.state.address.clone().unwrap_or_default()
+                }));
+            (
+                settings.hosts.clone(),
+                settings.group.clone(),
+                own.collect::<Vec<_>>(),
+            )
+        };
+        if let Some(group) = group {
+            hosts.extend(self.home.group(&group)?);
+            // Not written down yet the first time.
+            for host in own {
+                if !host.1.is_empty() && !hosts.contains(&host) {
+                    hosts.push(host);
+                }
+            }
+        }
+        hosts.sort();
+        Ok(hosts)
+    }
+
+    /// Keeps the addresses of the group up to date in the container.
+    fn follow_group(&self, system: &System, mut known: Vec<(String, String)>, over: &AtomicBool) {
+        while !pause(Duration::from_secs(1), over) {
+            if let Ok(hosts) = self.hosts()
+                && hosts != known
+                && write_hosts(system, &hosts).is_ok()
+            {
+                known = hosts;
+            }
+        }
+    }
+
+    /// Runs the health check from time to time and writes down what it says.
+    fn check_health(&self, system: &System, check: &Healthcheck, over: &AtomicBool) {
+        let time = |n: u64, default| {
+            if n == 0 {
+                Duration::from_secs(default)
+            } else {
+                Duration::from_nanos(n)
+            }
+        };
+        let interval = time(check.interval, 30);
+        let timeout = time(check.timeout, 30);
+        let retries = if check.retries == 0 { 3 } else { check.retries };
+        let grace = Instant::now() + Duration::from_nanos(check.start_period);
+        let Some(command_line) = health_line(check) else {
+            return;
+        };
+        let spec = ProcessSpec {
+            command_line,
+            create_std_in_pipe: false,
+            create_std_out_pipe: false,
+            create_std_err_pipe: false,
+            emulate_console: false,
+            console_size: None,
+            ..self.record().process.clone()
+        };
+        let mut failures = 0;
+        while !pause(interval, over) {
+            let passed = run_in(system, &spec, timeout, over);
+            if over.load(Ordering::Relaxed) {
+                return;
+            }
+            let new = if passed.is_ok_and(|code| code == Some(0)) {
+                failures = 0;
+                Some(Health::Healthy)
+            } else {
+                let started = self.record().state.health != Some(Health::Starting);
+                if started || Instant::now() >= grace {
+                    failures += 1;
+                }
+                (failures >= retries).then_some(Health::Unhealthy)
+            };
+            if new.is_some() && new != self.record().state.health {
+                // Tried again with the next check.
+                let _ = self.change(|state| state.health = new);
+            }
         }
     }
 }
 
-/// The number that the identifier of a container is.
-fn number(id: &str) -> Result<u128, Failure> {
-    Ok(u128::from_str_radix(id, 16)?)
+/// Waits for `time`, or until it is `over`, and tells whether it is.
+fn pause(time: Duration, over: &AtomicBool) -> bool {
+    let until = Instant::now() + time;
+    while Instant::now() < until && !over.load(Ordering::Relaxed) {
+        thread::sleep(Duration::from_millis(50).min(time));
+    }
+    over.load(Ordering::Relaxed)
 }
 
-/// Waits for the end of a process, or `None` if the user interrupts first.
-fn wait(process: &Process) -> Result<Option<Exit>, Failure> {
-    while !interrupted() {
-        if let Some(exit) = process.wait(Duration::from_millis(100))? {
-            return Ok(Some(exit));
+/// Runs a command in the container without its output. Its exit code is `None` if it had to
+/// be ended.
+fn run_in(
+    system: &System,
+    spec: &ProcessSpec,
+    timeout: Duration,
+    over: &AtomicBool,
+) -> Result<Option<u32>, Failure> {
+    let process = system.spawn(spec)?;
+    let until = Instant::now() + timeout;
+    while Instant::now() < until && !over.load(Ordering::Relaxed) {
+        if let Some(exit) = process.wait(Duration::from_millis(50))? {
+            return Ok(Some(exit.code));
         }
     }
+    process.terminate()?;
     Ok(None)
 }
 
-/// Marks the container in `path` as in use. Windows lets go of the mark when silobox ends, in
-/// whatever way.
-fn lock_container(path: &Path) -> io::Result<File> {
-    const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
-    const DELETE_AND_WRITE: u32 = 0x0001_0000 | 0x4000_0000;
-    File::options()
-        .access_mode(DELETE_AND_WRITE)
-        .write(true)
-        .create(true)
-        .share_mode(0)
-        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
-        .open(path.with_extension("lock"))
-}
-fn open_layer(media_type: &str, blob: impl Read + 'static) -> Result<Box<dyn Read>, Failure> {
-    if media_type.ends_with("gzip") {
-        Ok(Box::new(GzDecoder::new(blob)))
-    } else if media_type.ends_with("tar") {
-        Ok(Box::new(blob))
-    } else {
-        Err(format!("layers of type {media_type} are not supported yet").into())
+/// Replaces the file of names of the container. Done from inside, because a path in it seen
+/// from outside could lead to the host's own files.
+fn write_hosts(system: &System, hosts: &[(String, String)]) -> Result<(), Failure> {
+    let lines: Vec<_> = hosts
+        .iter()
+        .map(|(name, address)| format!("echo {address} {name}"))
+        .collect();
+    let spec = ProcessSpec {
+        command_line: format!(
+            r#"cmd /d /s /c "({})>%SystemRoot%\System32\drivers\etc\hosts""#,
+            lines.join("&")
+        ),
+        user: ADMINISTRATOR.into(),
+        ..ProcessSpec::default()
+    };
+    let limit = Duration::from_secs(20);
+    match run_in(system, &spec, limit, &AtomicBool::new(false))? {
+        Some(0) => Ok(()),
+        _ => Err("the names of other containers could not be written".into()),
     }
 }
 
-/// Copies until either end closes. Each piece is flushed, so that prompts show up. `steps`
-/// counts reads and writes, so it is odd while there is something to write.
-fn forward(from: &mut impl Read, to: &mut impl Write, steps: &AtomicU64) {
-    let mut buffer = [0; 8192];
-    while let Ok(n @ 1..) = from.read(&mut buffer) {
-        steps.fetch_add(1, Ordering::Relaxed);
-        let written = to.write_all(&buffer[..n]).and_then(|()| to.flush());
-        steps.fetch_add(1, Ordering::Relaxed);
-        if written.is_err() {
-            break;
+/// Starts another silobox with no window, which goes on when this one ends.
+fn start_hidden(arguments: &[&str]) -> std::io::Result<Child> {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    keep_console_private();
+    Command::new(std::env::current_exe()?)
+        .args(arguments)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
+        .spawn()
+}
+
+/// A Windows exit code has 32 bits; what does not fit in 8 is still a failure.
+pub fn exit_code(exit: Exit) -> ExitCode {
+    match u8::try_from(exit.code) {
+        Ok(code) => code.into(),
+        Err(_) => {
+            eprintln!("silobox: exit code {:#x}", exit.code);
+            ExitCode::from(255)
         }
     }
 }
 
-/// 32 hexadecimal digits. Unique, not secret.
-fn new_id() -> String {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    // The process number goes first because the start of the identifier is the host name.
-    format!("{:08x}{:024x}", std::process::id(), now)
+/// 32 hexadecimal digits. Unique, not secret. The first 12 are also unique in practice,
+/// because they are the name of the container for people.
+pub fn new_id() -> String {
+    // The standard library seeds this from the system's random numbers.
+    let random = || RandomState::new().hash_one(std::process::id());
+    format!("{:016x}{:016x}", random(), random())
 }
 
-fn process_spec(
-    config: &RunConfig,
-    arguments: &[String],
-    interactive: bool,
-) -> Result<ProcessSpec, Failure> {
-    let mut command = config.entrypoint.clone().unwrap_or_default();
-    if arguments.is_empty() {
+/// The container that `request` asks for. The image's layers and name are still to be filled.
+fn record(request: &Request, image: &Image) -> Result<Record, Failure> {
+    let config = &image.config.config;
+    let id = new_id();
+    let mut settings = request.settings.clone();
+    if settings.host_name.is_empty() {
+        settings.host_name = id[..12].into();
+    }
+    if let Some(name) = &request.name
+        && !is_name(name)
+    {
+        return Err(format!("not a name for a container: {name}").into());
+    }
+    if request.unchecked {
+        settings.health = None;
+    } else if settings.health.is_none() {
+        settings.health.clone_from(&config.healthcheck);
+    }
+    if let Some(health) = &mut settings.health {
+        if let ("CMD-SHELL", [_, text]) = (
+            health.test.first().map_or("", String::as_str),
+            health.test.as_slice(),
+        ) {
+            // Settled now, because the image may be gone later.
+            health.test = vec!["LINE".into(), shell_line(config, text)];
+        }
+        if health_line(health).is_none() {
+            settings.health = None;
+        }
+    }
+    Ok(Record {
+        id,
+        name: request.name.clone(),
+        created: now(),
+        keep: request.keep,
+        recipe: request.recipe.clone(),
+        process: process_spec(config, request)?,
+        settings,
+        ..Record::default()
+    })
+}
+
+/// The command line of a health check, if there is one.
+fn health_line(check: &Healthcheck) -> Option<String> {
+    match check.test.split_first()? {
+        (kind, [line]) if kind == "LINE" => Some(line.clone()),
+        (kind, arguments) if kind == "CMD" && !arguments.is_empty() => Some(quote::join(arguments)),
+        _ => None,
+    }
+}
+
+/// A command line that has the shell of the image run `text`.
+pub fn shell_line(config: &RunConfig, text: &str) -> String {
+    match &config.shell {
+        // `cmd` takes everything between the first quote and the last one as it is.
+        None => format!(r#"cmd /S /C "{text}""#),
+        Some(shell) if shell.first().is_some_and(|s| is_cmd(s)) => {
+            format!(r#"{} "{text}""#, quote::join(shell))
+        }
+        Some(shell) => {
+            let mut line = shell.clone();
+            line.push(text.into());
+            quote::join(&line)
+        }
+    }
+}
+
+fn is_cmd(program: &str) -> bool {
+    let name = program.rsplit(['\\', '/']).next().unwrap_or(program);
+    name.eq_ignore_ascii_case("cmd") || name.eq_ignore_ascii_case("cmd.exe")
+}
+
+fn process_spec(config: &RunConfig, request: &Request) -> Result<ProcessSpec, Failure> {
+    let mut command = match &request.entrypoint {
+        Some(entrypoint) => entrypoint.clone(),
+        None => config.entrypoint.clone().unwrap_or_default(),
+    };
+    if !request.arguments.is_empty() {
+        command.extend_from_slice(&request.arguments);
+    } else if request.entrypoint.is_none() {
         command.extend(config.cmd.clone().unwrap_or_default());
-    } else {
-        command.extend_from_slice(arguments);
     }
     if command.is_empty() {
         return Err("the image has no default command; give one".into());
     }
-    let environment: BTreeMap<String, String> = config
+    let mut environment: BTreeMap<String, String> = config
         .env
         .iter()
         .flatten()
         .filter_map(|pair| pair.split_once('='))
         .map(|(name, value)| (name.to_owned(), value.to_owned()))
         .collect();
+    for (name, value) in &request.environment {
+        // Windows does not tell capital letters apart in these names.
+        environment.retain(|old, _| !old.eq_ignore_ascii_case(name));
+        environment.insert(name.clone(), value.clone());
+    }
     Ok(ProcessSpec {
-        command_line: command
-            .iter()
-            .map(|a| quote(a))
-            .collect::<Vec<_>>()
-            .join(" "),
-        user: config.user.clone(),
-        working_directory: config.working_dir.clone(),
+        command_line: quote::join(&command),
+        user: request.user.clone().unwrap_or_else(|| config.user.clone()),
+        working_directory: request
+            .directory
+            .clone()
+            .unwrap_or_else(|| config.working_dir.clone()),
         environment,
-        create_std_in_pipe: interactive,
+        create_std_in_pipe: request.interactive,
         create_std_out_pipe: true,
-        create_std_err_pipe: true,
+        // A terminal has only one output.
+        create_std_err_pipe: !request.terminal,
+        emulate_console: request.terminal,
+        console_size: None,
     })
-}
-
-/// Quotes an argument the way Windows programs split their command line.
-fn quote(argument: &str) -> String {
-    if !argument.is_empty() && !argument.contains([' ', '\t', '"']) {
-        return argument.into();
-    }
-    let mut out = String::from('"');
-    let mut backslashes = 0;
-    for c in argument.chars() {
-        if c == '\\' {
-            backslashes += 1;
-            continue;
-        }
-        // Backslashes are only special before a quote.
-        let count = if c == '"' {
-            backslashes * 2 + 1
-        } else {
-            backslashes
-        };
-        out.extend(std::iter::repeat_n('\\', count));
-        out.push(c);
-        backslashes = 0;
-    }
-    out.extend(std::iter::repeat_n('\\', backslashes * 2));
-    out.push('"');
-    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_container_in_use_cannot_be_locked_again() {
-        let path = std::env::temp_dir().join(format!("silobox-lock-{}", std::process::id()));
-        let lock = lock_container(&path).unwrap();
-        assert!(lock_container(&path).is_err());
-        assert!(fs::remove_file(path.with_extension("lock")).is_err());
-        drop(lock);
-        assert!(!path.with_extension("lock").exists());
-    }
-
-    #[test]
-    fn arguments_are_quoted_only_when_needed() {
-        assert_eq!(quote("/c"), "/c");
-        assert_eq!(quote(r"C:\x\"), r"C:\x\");
-        assert_eq!(quote(""), r#""""#);
-        assert_eq!(quote("a b"), r#""a b""#);
-        assert_eq!(quote(r"a b\"), r#""a b\\""#);
-        assert_eq!(quote(r#"say "hi""#), r#""say \"hi\"""#);
+    fn image() -> Image {
+        serde_json::from_str::<silobox_oci::ImageConfig>(
+            r#"{"os":"windows","config":{"Entrypoint":["app"],"Cmd":["default"],"Env":["A=1=2","Path=x"],
+                "Healthcheck":{"Test":["CMD-SHELL","curl \"x\""]}}}"#,
+        )
+        .map(|config| Image {
+            manifest: serde_json::from_str(
+                r#"{"config":{"mediaType":"","size":0,"digest":"sha256:2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"},"layers":[]}"#,
+            )
+            .unwrap(),
+            config,
+        })
+        .unwrap()
     }
 
     #[test]
     fn arguments_replace_the_command_but_not_the_entrypoint() {
-        let config = RunConfig {
-            entrypoint: Some(vec!["app".into()]),
-            cmd: Some(vec!["default".into()]),
-            env: Some(vec!["A=1=2".into()]),
-            ..RunConfig::default()
-        };
-        let line = |arguments: &[String]| {
-            process_spec(&config, arguments, false)
-                .map(|s| s.command_line)
+        let line = |request: Request| {
+            record(&request, &image())
+                .map(|r| r.process.command_line)
                 .unwrap_or_default()
         };
-        assert_eq!(line(&[]), "app default");
-        assert_eq!(line(&["x y".into()]), r#"app "x y""#);
-        let spec = process_spec(&config, &[], false).unwrap();
-        assert_eq!(spec.environment["A"], "1=2");
-        assert!(process_spec(&RunConfig::default(), &[], false).is_err());
+        assert_eq!(line(Request::default()), "app default");
+        let request = Request {
+            arguments: vec!["x y".into()],
+            ..Request::default()
+        };
+        assert_eq!(line(request.clone()), r#"app "x y""#);
+        let entrypoint = |entrypoint: &[&str], request: Request| {
+            line(Request {
+                entrypoint: Some(entrypoint.iter().map(|&s| s.into()).collect()),
+                ..request
+            })
+        };
+        assert_eq!(entrypoint(&["other"], request), r#"other "x y""#);
+        assert_eq!(entrypoint(&["other"], Request::default()), "other");
+        assert_eq!(entrypoint(&[], Request::default()), "");
+    }
+
+    #[test]
+    fn variables_are_replaced_whatever_their_letters() {
+        let request = Request {
+            environment: [("PATH".into(), "y".into())].into(),
+            ..Request::default()
+        };
+        let environment = record(&request, &image()).unwrap().process.environment;
+        assert_eq!(environment.len(), 2);
+        assert_eq!((&*environment["A"], &*environment["PATH"]), ("1=2", "y"));
+    }
+
+    #[test]
+    fn the_health_check_comes_from_the_image_unless_refused() {
+        let made = record(&Request::default(), &image()).unwrap();
+        let health = made.settings.health.unwrap();
+        assert_eq!(health_line(&health).unwrap(), r#"cmd /S /C "curl "x"""#);
+        let request = Request {
+            unchecked: true,
+            ..Request::default()
+        };
+        assert!(
+            record(&request, &image())
+                .unwrap()
+                .settings
+                .health
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn identifiers_differ_from_the_start() {
+        let (a, b) = (new_id(), new_id());
+        assert_eq!(a.len(), 32);
+        assert_ne!(a[..12], b[..12]);
+    }
+
+    #[test]
+    fn other_shells_get_one_argument() {
+        let config = RunConfig {
+            shell: Some(vec!["powershell".into(), "-Command".into()]),
+            ..RunConfig::default()
+        };
+        assert_eq!(
+            shell_line(&config, r#"echo "a""#),
+            r#"powershell -Command "echo \"a\"""#
+        );
     }
 }

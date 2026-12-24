@@ -1,0 +1,4 @@
+# The C runtime goes inside silobox.exe: `build` runs it in containers that do not have it, and
+# so do computers where nobody has installed it.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]

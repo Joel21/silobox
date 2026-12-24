@@ -1,80 +1,102 @@
 # silobox
 
-Containers on Windows without a virtual machine: no Hyper-V, no WSL, no background daemon.
-One Rust binary with a command line that will feel familiar to a Docker user.
+Containers on Windows without a virtual machine: no Hyper-V, no WSL, no background service.
+One program with a command line that will feel familiar to a Docker user.
 
-> **Early work.** silobox can download Windows images, such as Nano Server, Server Core and .NET,
-> and run commands in them, with network and published ports. It has only been tried on one PC, which has
-> Hyper-V turned on, so running without it is still to be shown.
+```powershell
+silobox run --rm nanoserver:ltsc2025 cmd /c echo hello
+silobox run -d --name web -p 8080:80 mcr.microsoft.com/windows/servercore/iis:windowsservercore-ltsc2025
+silobox build -t my-app .
+silobox compose up -d
+```
 
-## The idea
+> **Early work.** Only Windows images run today; Linux images are the next engine. silobox has been
+> tried on a single PC, which has Hyper-V turned on. It uses nothing from Hyper-V, but running on a
+> Windows without it is still to be shown.
 
-One front end (images, layers, command line) over two engines:
+## What works
+
+- **Images**: `pull`, `images`, `rmi`, with several layers and downloads that resume. Public
+  registries only.
+- **Containers**: in the foreground, with a terminal (`-it`) or in the background (`-d`); `ps`,
+  `logs`, `exec`, `stop`, `start`, `restart`, `wait`, `rm`, `inspect`, `stats`; restart policies,
+  health checks, memory and CPU limits.
+- **Network**: NAT with published ports, or none at all. `capture` saves the IPv4 packets of a
+  container, or of the computer, in a file for Wireshark, with no driver to install.
+- **Files**: shared folders and volumes, also read-only.
+- **Graphics cards**: `--gpus all`. CUDA has been tried in Server Core with two NVIDIA cards, using
+  the driver of the computer; the image needs none. It does not work in Nano Server.
+- **`build`**: Dockerfiles with stages, cache, `.dockerignore`, `ARG`, `SHELL` and `HEALTHCHECK`.
+- **`compose`**: services that find each other by name, dependencies with conditions, volumes and
+  builds. What a file asks for and silobox cannot do is refused, or reported and left out.
+
+Not there yet: private registries, `push`, choosing one graphics card, and starting containers
+with Windows.
+
+## Install
+
+You need 64-bit Windows 11 or Windows Server, and administrator rights: Windows only lets
+administrators create containers.
+
+1. Turn on the `Containers` feature, from an administrator terminal. Windows may ask to restart.
+
+   ```powershell
+   dism.exe /Online /Enable-Feature /FeatureName:Containers /All
+   ```
+
+2. Get `silobox.exe` from the [releases](https://github.com/PabloSoage/silobox/releases), or build it
+   with Rust 1.89 or later: `cargo build --release`.
+3. Check that all is well. This changes nothing, and returns 0 when nothing is missing:
+
+   ```powershell
+   silobox doctor
+   ```
+
+## Use
+
+`silobox help` lists the commands, and `silobox help run` (or `exec`, `build`, `compose`) their
+options. Some things differ from Docker:
+
+- **There is no service.** Each container in the background is looked after by a small hidden
+  `silobox` process. After Windows restarts, containers stay stopped until `silobox start`.
+- **The image must match your Windows.** They share the kernel, so silobox picks the variant for your
+  version, and an image for a newer Windows does not run.
+- **Shared folders and users.** Images such as Nano Server run as `ContainerUser`, who cannot open
+  folders that belong only to you. Use `-u ContainerAdministrator`, or allow it on the folder.
+  Volumes have no such problem.
+- **In `-v`, a bare name is a volume** and a folder needs a path: `-v data:C:\data`,
+  `-v .\code:C:\src:ro`.
+- **Published ports** open on every address of the computer.
+- **`--cpus` is approximate** below one processor: Windows may give less than what is asked.
+- **`COPY` does not follow links**, and `ADD` neither downloads nor unpacks.
+
+Everything is kept in `%ProgramData%\silobox`. `silobox prune` frees what no image needs. The network
+is called `silobox` and lasts until Windows restarts. With `SILOBOX_TIMINGS` set, silobox prints how
+many milliseconds each step takes.
+
+## Speed
+
+Programs run on the kernel and the CPU of the computer, with nothing in between. Starting Nano Server,
+running `cmd /c exit 0` and getting the prompt back takes 0.6 s without network and 0.7 s with it
+(medians of 5 on a Ryzen 9 9950X3D). The first start of an image also unpacks it, which for Server Core
+(2.4 GB to download) takes about two minutes.
+
+## Safety
+
+Containers share the kernel with Windows, so they are not a boundary as strong as a virtual machine.
+Do not run hostile code in them.
+
+## How it works
+
+One front end (images, layers, command line) over engines:
 
 | Engine | Runs | How | State |
 |---|---|---|---|
-| `windows` | Windows images (Nano Server, Server Core) | process isolation in the Windows kernel, through the Host Compute Service | runs Nano Server, Server Core and .NET |
-| `linux` | Linux x86-64 images | the program's code runs directly on the CPU in a Windows process; its system calls are served by silobox | after the first engine |
+| `windows` | Windows images | process isolation in the Windows kernel, through the Host Compute Service, as Docker does | works |
+| `linux` | Linux x86-64 images | the program's code runs directly on the CPU in a Windows process; its system calls are served by silobox | next |
 
-In both, the program runs on the host's own kernel and CPU. The aims, in order:
-
-1. **Speed**, measured against Docker on native Ubuntu on the same machine.
-2. **Hardware access**: GPUs, and network interfaces for traffic analysis.
-3. **Compatibility** with OCI images and the Docker command line.
-
-Neither engine is a security boundary as strong as a virtual machine. Do not plan on running
-hostile code in them.
-
-## Try it
-
-Requires 64-bit Windows 11 and Rust 1.88 or later.
-
-```powershell
-cargo run --release -p silobox -- doctor
-```
-
-It reads the Windows build, the `Containers` feature, the host services and the HCS API, and
-changes nothing. The exit code is 0 when nothing is missing. Without administrator rights the
-HCS API cannot be tested, and `doctor` says so.
-
-Then, from an administrator terminal and with the `Containers` feature on:
-
-```powershell
-.\target\release\silobox.exe run nanoserver:ltsc2025 cmd /c echo hello
-.\target\release\silobox.exe run -i nanoserver:ltsc2025 cmd
-```
-
-Containers reach the network through the computer's own connection, on a NAT network called
-`silobox` that lasts until Windows restarts. `--network none` leaves a container without network, and
-`-p 8080:80` publishes its port 80 as 8080 on **every** address of the computer.
-
-`-v C:\code:C:\src` shares a folder, and `:ro` at the end makes it read-only. Images such as Nano
-Server run as `ContainerUser`, who cannot open folders that belong only to you: choose another user
-with `-u ContainerAdministrator`, or allow it on the folder.
-
-`--gpus all` shares the graphics cards, using the driver already installed on the computer; the image
-does not need one. CUDA has been tried in Server Core with two NVIDIA cards. It does not work in Nano
-Server.
-
-The first run downloads the image (194 MB). The container is deleted when its command ends, in the
-background unless it publishes ports, and `run` returns the command's exit code. An image that is
-already here is used as it is; `pull` looks for a newer one. With `SILOBOX_TIMINGS` set, `run` prints
-how many milliseconds each step takes. Everything is kept in `%ProgramData%\silobox`.
-
-## Roadmap
-
-- [x] `doctor`
-- [x] `pull` and `run` for Nano Server through HCS
-- [ ] The same on a Windows without Hyper-V
-- [x] Images with several layers
-- [x] NAT network and published ports
-- [x] Shared folders
-- [x] Graphics cards, with CUDA
-- [ ] `ps`, `exec`, `logs`, `rm`
-- [ ] Volumes, published ports, CPU and memory limits
-- [ ] GPU and network interface access
-- [ ] `build` and Compose
-- [ ] The `linux` engine
+The aims, in order: speed, measured against Docker on native Ubuntu on the same machine; access to
+hardware; and compatibility with OCI images and the Docker command line.
 
 ## Related projects
 

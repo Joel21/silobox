@@ -1,14 +1,26 @@
 //! Command line of silobox.
 
+mod arguments;
+mod attach;
+mod builder;
+mod compose;
 mod container;
+mod context;
+mod dockerfile;
+mod home;
+mod log;
+mod manage;
+mod pcap;
+mod quote;
+mod record;
 
 use std::process::ExitCode;
 
-use silobox_engine_windows::{Folder, Port, Protocol};
 use silobox_host::{Host, Verdict, checks};
-use silobox_oci::Reference;
 
-use crate::container::{Home, RunOptions};
+use crate::arguments::{Options, UsageError, parse_build, parse_exec, parse_run};
+use crate::home::{Home, lock_container};
+use crate::manage::{GRACE, print_line, size};
 
 type Failure = Box<dyn std::error::Error>;
 
@@ -17,168 +29,339 @@ Containers on Windows without a virtual machine
 
 Usage: silobox <command>
 
-Commands:
-  run [OPTIONS] IMAGE [COMMAND [ARGUMENT...]]
-           Run a command in a new container and delete it afterwards.
-           Needs administrator rights
-             -i                     Pass input on
-             -p HOST:CONTAINER      Publish a TCP port on every address of this
-                                    computer; add /udp for UDP
-             -u USER                Run as this user of the image, such as
-                                    ContainerAdministrator
-             -v FOLDER:PATH         Share a folder with the container, which sees
-                                    it at PATH; add :ro to make it read-only
-             --gpus all             Share the graphics cards with the container
-             --network nat|none     Connect it through this computer (default),
-                                    or not at all
-  pull IMAGE
-           Download an image. Needs administrator rights
+Containers:
+  run      Run a command in a new container
+  ps       List running containers; -a, all; -q, only identifiers
+  logs     Print what a container has written; -f, go on; -t, with times
+  exec     Run one more command in a container
+  stop     End containers; -t SECONDS, how long to wait before forcing (10)
+  start    Start containers that have ended
+  restart  Stop and start containers
+  wait     Wait for a container to end and print its exit code
+  rm       Delete containers; -f, even if they are running
+  inspect  Print everything about a container, as JSON
+  stats    Print the processor and memory that containers use
+  capture  Save the packets of a container for Wireshark: capture -w FILE NAME;
+           also those of this computer, with one of its addresses as NAME
+
+Images and volumes:
+  pull     Download an image
+  build    Build an image from a Dockerfile
+  images   List images; -q, only names
+  rmi      Delete images; their files go with the next prune
+  volume   ls, or rm NAME...
+  prune    Delete the files that no image or container uses, and the network if
+           there are no containers; --containers, first those that have ended
+
+Several containers at once, from a compose.yaml:
+  compose  up, down, ps, logs, exec, build, stop, start, restart
+
+Other:
   doctor   Check whether this Windows can run containers; changes nothing
-  version  Print the version";
+  version  Print the version
+  help     Print this, or the options of `run`, `exec`, `build`
+           or `compose`
+
+Everything but doctor, version and help needs administrator rights.";
+
+const RUN_USAGE: &str = "\
+Usage: silobox run [OPTIONS] IMAGE [COMMAND [ARGUMENT...]]
+
+Without -d, the container is deleted when its command ends, and silobox ends
+with the same exit code.
+
+  -d                   Leave it running and print its identifier
+  --rm                 With -d, delete it when it ends
+  -i                   Pass input on
+  -t                   Give it a terminal
+  --name NAME          Name for the other commands
+  -e NAME=VALUE        Set a variable; without =VALUE, copy it from here
+  --env-file FILE      Set the variables in a file, one per line
+  -u USER              Run as this user, such as ContainerAdministrator
+  -w PATH              Directory to start in
+  --entrypoint PROGRAM Replace the program of the image
+  --hostname NAME      Name of the computer inside
+  --add-host NAME:IP   Add a name to its hosts file
+  -v FOLDER:PATH[:ro]  Share a folder, seen as PATH inside; :ro, only to read
+  -v NAME:PATH[:ro]    The same with a volume kept by silobox
+  -p HOST:CONTAINER    Publish a port on every address of this computer; add
+                       /udp for UDP
+  --network nat|none   Connect it through this computer (default) or not at all
+  -m, --memory SIZE    The most memory it may use, such as 512m or 2g
+  --cpus NUMBER        The most processors it may use, such as 1.5
+  --gpus all           Share the graphics cards
+  --restart POLICY     When its program ends: no (default), always, on-failure,
+                       or on-failure:TIMES
+  --health-cmd LINE    Check that it is well with this command
+  --health-interval, --health-timeout, --health-start-period TIME
+                       Such as 30s or 1m
+  --health-retries N   Failures in a row that mean it is not well
+  --no-healthcheck     Do not check it, even if the image says how";
+
+const EXEC_USAGE: &str = "\
+Usage: silobox exec [OPTIONS] CONTAINER COMMAND [ARGUMENT...]
+
+  -i             Pass input on
+  -t             Give it a terminal
+  -e NAME=VALUE  Set a variable
+  -u USER        Run as this user
+  -w PATH        Directory to start in";
+
+const BUILD_USAGE: &str = "\
+Usage: silobox build -t NAME [OPTIONS] FOLDER
+
+  -t NAME                 Name of the image
+  -f FILE                 The Dockerfile, if it is not FOLDER\\Dockerfile
+  --build-arg NAME=VALUE  Set a variable declared with ARG; may be repeated
+  --target STAGE          Build only up to this stage
+  --no-cache              Do again even what was done before
+  --network nat|none      Network for the RUN steps (nat)
+
+Not supported yet: options of RUN such as --mount, here-documents, ONBUILD, and
+ADD with addresses or archives.";
+
+const COMPOSE_USAGE: &str = "\
+Usage: silobox compose [-f FILE] [-p PROJECT] COMMAND
+
+  up [-d] [--build] [SERVICE...]      Start services, and first those they need.
+                                      Without -d, print what they write and stop
+                                      them with Ctrl+C
+  down [-v] [-t SECONDS]              Stop and delete the containers; -v, also the
+                                      volumes
+  ps                                  List the containers
+  logs [-f] [SERVICE...]              Print what they have written
+  exec [OPTIONS] SERVICE COMMAND...   Run one more command
+  build [SERVICE...]                  Build the images
+  stop, restart [-t SECONDS] [SERVICE...]
+  start [SERVICE...]
+  config [SERVICE...]                 Print how silobox understands the file
+
+Services find each other by name. What the file asks for and silobox cannot do is
+refused, or reported and left out.";
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-        ["doctor"] => doctor(),
-        ["pull", image] => report(pull(image)),
-        // Not for people: `run` leaves the cleaning to it.
-        ["discard", id] => report(discard(id)),
-        ["run", ..] => match parse_run(&args[1..]) {
-            Ok((options, image, arguments)) => report(run(image, arguments, &options)),
-            Err(error) => {
-                eprintln!("silobox: {error}\n\n{USAGE}");
-                ExitCode::from(2)
-            }
-        },
-        ["version" | "--version" | "-V"] => {
-            println!("silobox {}", env!("CARGO_PKG_VERSION"));
-            ExitCode::SUCCESS
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    let result = match arguments.split_first() {
+        Some((command, rest)) => dispatch(command, rest),
+        None => {
+            print_line(USAGE);
+            Ok(ExitCode::SUCCESS)
         }
-        [] | ["help" | "--help" | "-h"] => {
-            println!("{USAGE}");
-            ExitCode::SUCCESS
-        }
-        _ => {
-            eprintln!("silobox: unknown command: {}\n\n{USAGE}", args.join(" "));
-            ExitCode::from(2)
-        }
-    }
-}
-
-/// Failures of silobox itself end in 125, as in Docker, to tell them from the program's.
-fn report(result: Result<ExitCode, Failure>) -> ExitCode {
+    };
     result.unwrap_or_else(|error| {
         eprintln!("silobox: {error}");
+        if error.is::<UsageError>() {
+            eprintln!("Try: silobox help");
+            return ExitCode::from(2);
+        }
+        // Failures of silobox itself, as in Docker, to tell them from the program's.
         ExitCode::from(125)
     })
 }
 
-fn pull(image: &str) -> Result<ExitCode, Failure> {
-    let reference: Reference = image.parse()?;
-    Home::open()?.pull(&reference)?;
-    println!("{reference}");
+fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
+    match command {
+        "run" => {
+            let run = parse_run(rest)?;
+            let home = Home::open()?;
+            if !run.behind {
+                return home.run(&run.request);
+            }
+            print_line(&home.run_behind(&run.request)?);
+        }
+        "exec" => {
+            let exec = parse_exec(rest)?;
+            return Home::open()?.exec(&exec);
+        }
+        "ps" => {
+            let options = Options::parse(rest, &["-a", "-q"], &[])?;
+            options.names(0..=0)?;
+            Home::open()?.ps(options.has("-a"), options.has("-q"))?;
+        }
+        "logs" => {
+            let options = Options::parse(rest, &["-f", "-t"], &[])?;
+            let names = options.names(1..=1)?;
+            Home::open()?.logs(&names[0], options.has("-f"), options.has("-t"))?;
+        }
+        "stop" | "restart" => {
+            let options = Options::parse(rest, &[], &["-t"])?;
+            let names = options.names(1..=usize::MAX)?;
+            let seconds = match options.value("-t") {
+                Some(text) => text
+                    .parse()
+                    .map_err(|_| UsageError(format!("not a number of seconds: {text}")))?,
+                None => GRACE,
+            };
+            let home = Home::open()?;
+            each(names, |name| {
+                let record = home.find(name)?;
+                home.stop(&record, seconds)?;
+                if command == "restart" {
+                    home.start(&record)?;
+                }
+                Ok(())
+            })?;
+        }
+        "start" => {
+            let options = Options::parse(rest, &[], &[])?;
+            let names = options.names(1..=usize::MAX)?;
+            let home = Home::open()?;
+            each(names, |name| home.start(&home.find(name)?))?;
+        }
+        "wait" => {
+            let options = Options::parse(rest, &[], &[])?;
+            let names = options.names(1..=1)?;
+            print_line(&Home::open()?.wait(&names[0])?.to_string());
+        }
+        "rm" => {
+            let options = Options::parse(rest, &["-f"], &[])?;
+            let names = options.names(1..=usize::MAX)?;
+            let home = Home::open()?;
+            each(names, |name| {
+                home.remove(&home.find(name)?, options.has("-f"))
+            })?;
+        }
+        "inspect" => {
+            let options = Options::parse(rest, &[], &[])?;
+            let names = options.names(1..=1)?;
+            let record = Home::open()?.find(&names[0])?;
+            print_line(&serde_json::to_string_pretty(&record)?);
+        }
+        "stats" => {
+            Options::parse(rest, &[], &[])?.names(0..=0)?;
+            Home::open()?.stats()?;
+        }
+        "capture" => {
+            let options = Options::parse(rest, &[], &["-w"])?;
+            let names = options.names(1..=1)?;
+            pcap::capture(&names[0], options.value("-w").unwrap_or("-"))?;
+        }
+        "pull" => {
+            let options = Options::parse(rest, &[], &[])?;
+            let names = options.names(1..=1)?;
+            let reference = names[0].parse()?;
+            let home = Home::open()?;
+            let _using = home.using()?;
+            home.pull(&reference)?;
+            print_line(&reference.to_string());
+        }
+        "build" => {
+            let build = parse_build(rest)?;
+            let name = Home::open()?.build_image(&build)?;
+            print_line(&name);
+        }
+        "compose" => return compose::compose(rest),
+        "images" => {
+            let options = Options::parse(rest, &["-q"], &[])?;
+            options.names(0..=0)?;
+            Home::open()?.list_images(options.has("-q"))?;
+        }
+        "rmi" => {
+            let options = Options::parse(rest, &[], &[])?;
+            let names = options.names(1..=usize::MAX)?;
+            let home = Home::open()?;
+            each(names, |name| home.remove_image(name))?;
+        }
+        "volume" => {
+            let options = Options::parse(rest, &[], &[])?;
+            match options.names(1..=usize::MAX)? {
+                [list] if list == "ls" => {
+                    for name in Home::open()?.volumes()? {
+                        print_line(&name);
+                    }
+                }
+                [remove, names @ ..] if remove == "rm" && !names.is_empty() => {
+                    let home = Home::open()?;
+                    each(names, |name| home.remove_volume(name))?;
+                }
+                _ => return Err(UsageError("volume needs ls, or rm and names".into()).into()),
+            }
+        }
+        "prune" => {
+            let options = Options::parse(rest, &["--containers"], &[])?;
+            options.names(0..=0)?;
+            let home = Home::open()?;
+            if options.has("--containers") {
+                home.remove_ended()?;
+            }
+            print_line(&format!(
+                "{} of downloads deleted, and the layers unpacked from them",
+                size(home.prune()?)
+            ));
+        }
+        "doctor" => {
+            Options::parse(rest, &[], &[])?.names(0..=0)?;
+            return Ok(doctor());
+        }
+        "version" | "--version" | "-V" => {
+            print_line(&format!("silobox {}", env!("CARGO_PKG_VERSION")));
+        }
+        "help" | "--help" | "-h" => print_line(match rest.first().map(String::as_str) {
+            Some("run") => RUN_USAGE,
+            Some("exec") => EXEC_USAGE,
+            Some("build") => BUILD_USAGE,
+            Some("compose") => COMPOSE_USAGE,
+            _ => USAGE,
+        }),
+        // Not for people: it runs inside the containers of `build`.
+        "place" => {
+            let [plan] = rest else {
+                return Err(UsageError("place needs a plan".into()).into());
+            };
+            context::place(std::path::Path::new(plan))?;
+        }
+        // These two are not for people either: `run` uses them.
+        "discard" | "supervise" => {
+            let [id] = rest else {
+                return Err(UsageError(format!("{command} needs a container")).into());
+            };
+            let home = Home::open()?;
+            if command == "supervise" {
+                home.supervise(id)?;
+            } else {
+                discard(&home, id)?;
+            }
+        }
+        _ => return Err(UsageError(format!("unknown command: {command}")).into()),
+    }
     Ok(ExitCode::SUCCESS)
 }
 
-fn discard(id: &str) -> Result<ExitCode, Failure> {
-    Home::open()?.discard(id)?;
-    Ok(ExitCode::SUCCESS)
-}
-
-fn run(image: &str, arguments: &[String], options: &RunOptions) -> Result<ExitCode, Failure> {
-    Home::open()?.run(&image.parse()?, arguments, options)
-}
-
-/// Splits what follows `run` into options, image, and what to run in it.
-fn parse_run(args: &[String]) -> Result<(RunOptions, &str, &[String]), String> {
-    let mut options = RunOptions::default();
-    let mut rest = args;
-    while let [first, tail @ ..] = rest {
-        let mut value = || match tail {
-            [value, tail @ ..] => {
-                rest = tail;
-                Ok(value.as_str())
-            }
-            [] => Err(format!("{first} needs a value")),
-        };
-        match first.as_str() {
-            "-i" => {
-                options.interactive = true;
-                rest = tail;
-            }
-            "-p" => options.ports.push(parse_port(value()?)?),
-            "-u" => options.user = Some(value()?.into()),
-            "-v" => options.folders.push(parse_folder(value()?)?),
-            "--gpus" => match value()? {
-                "all" => options.gpus = true,
-                other => return Err(format!("--gpus only takes all, not {other}")),
-            },
-            "--network" => {
-                options.network = match value()? {
-                    "nat" => true,
-                    "none" => false,
-                    other => return Err(format!("unknown network: {other}")),
+/// Does the same for each name and prints those that went well. One that fails does not stop
+/// the others.
+fn each(names: &[String], f: impl Fn(&str) -> Result<(), Failure>) -> Result<(), Failure> {
+    let mut failed = None;
+    for name in names {
+        match f(name) {
+            Ok(()) => print_line(name),
+            Err(error) => {
+                if let Some(earlier) = failed.replace(error) {
+                    eprintln!("silobox: {earlier}");
                 }
             }
-            option if option.starts_with('-') => return Err(format!("unknown option: {option}")),
-            _ if !options.network && !options.ports.is_empty() => {
-                return Err("ports cannot be published without a network".into());
-            }
-            image => return Ok((options, image, tail)),
         }
     }
-    Err("run needs an image".into())
+    failed.map_or(Ok(()), Err)
 }
 
-/// Reads `FOLDER:PATH`, with `:ro` after it to make it read-only.
-fn parse_folder(text: &str) -> Result<Folder, String> {
-    let (paths, read_only) = match text.strip_suffix(":ro") {
-        Some(paths) => (paths, true),
-        None => (text.strip_suffix(":rw").unwrap_or(text), false),
-    };
-    // The container's path starts at the last drive letter, so the colon before it separates.
-    let (host, container) = paths
-        .rfind(r":\")
-        .and_then(|colon| colon.checked_sub(2))
-        .filter(|&separator| paths.as_bytes()[separator] == b':')
-        .map(|separator| (&paths[..separator], &paths[separator + 1..]))
-        .filter(|(host, container)| {
-            !host.is_empty() && container.as_bytes()[0].is_ascii_alphabetic() && container.len() > 3
-        })
-        .ok_or_else(|| format!(r"not FOLDER:C:\PATH: {text}"))?;
-    let host = std::path::absolute(host).map_err(|e| format!("{host}: {e}"))?;
-    if !host.is_dir() {
-        return Err(format!("{}: not a folder", host.display()));
+/// Deletes a container once its silobox lets go of it.
+fn discard(home: &Home, id: &str) -> Result<(), Failure> {
+    if id.len() != 32 {
+        return Err("not a container".into());
     }
-    Ok(Folder {
-        host_path: host
-            .to_str()
-            .ok_or("the folder's name is not valid Unicode")?
-            .into(),
-        container_path: container.into(),
-        read_only,
-    })
-}
-
-/// Reads `HOST:CONTAINER`, with `/tcp` or `/udp` after it.
-fn parse_port(text: &str) -> Result<Port, String> {
-    let (ports, protocol) = match text.split_once('/') {
-        None => (text, Protocol::Tcp),
-        Some((ports, "tcp")) => (ports, Protocol::Tcp),
-        Some((ports, "udp")) => (ports, Protocol::Udp),
-        Some(_) => return Err(format!("unknown protocol: {text}")),
+    home::number(id)?;
+    let path = home.container(id);
+    let mut tries = 0;
+    let _lock = loop {
+        match lock_container(&path) {
+            Err(_) if tries < 1000 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            lock => break lock?,
+        }
     };
-    let number = |text: &str| text.parse::<u16>().ok().filter(|&n| n != 0);
-    ports
-        .split_once(':')
-        .and_then(|(host, container)| {
-            Some(Port {
-                host: number(host)?,
-                container: number(container)?,
-                protocol,
-            })
-        })
-        .ok_or_else(|| format!("not HOST:CONTAINER: {text}"))
+    home.discard(id)
 }
 
 fn doctor() -> ExitCode {
@@ -189,71 +372,11 @@ fn doctor() -> ExitCode {
             Verdict::Warn => "warn",
             Verdict::Fail => "FAIL",
         };
-        println!("{mark:<5} {:<19} {}", check.name, check.detail);
+        print_line(&format!("{mark:<5} {:<19} {}", check.name, check.detail));
     }
     if checks.iter().any(|c| c.verdict == Verdict::Fail) {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn args(line: &str) -> Vec<String> {
-        line.split(' ').map(Into::into).collect()
-    }
-
-    #[test]
-    fn options_end_at_the_image() {
-        let line = args("-i -p 8080:80 -p 53:53/udp -u me image cmd -p x");
-        let (options, image, arguments) = parse_run(&line).unwrap();
-        assert!(options.interactive && options.network);
-        assert_eq!(options.ports.len(), 2);
-        assert_eq!(options.user.as_deref(), Some("me"));
-        assert_eq!(options.ports[1].protocol, Protocol::Udp);
-        assert_eq!((image, arguments), ("image", &line[8..]));
-    }
-
-    #[test]
-    fn folders_are_split_at_the_right_colon() {
-        let folder = parse_folder(r"C:\Windows:C:\data:ro").unwrap();
-        assert_eq!(folder.host_path, r"C:\Windows");
-        assert_eq!(folder.container_path, r"C:\data");
-        assert!(folder.read_only);
-        // Relative to the current directory.
-        let folder = parse_folder(r"src:D:\a\b").unwrap();
-        assert!(folder.host_path.ends_with(r"\src") && !folder.read_only);
-        for bad in [
-            r"C:\Windows",
-            r"C:\Windows:data",
-            r"C:\Windows:C:\",
-            r":C:\data",
-            r"C:\no such folder:C:\data",
-            "",
-        ] {
-            assert!(parse_folder(bad).is_err(), "{bad}");
-        }
-    }
-
-    #[test]
-    fn wrong_options_are_refused() {
-        for bad in [
-            "-i",
-            "-p",
-            "-x image",
-            "-p 80 image",
-            "-p 0:80 image",
-            "-p 1:70000 image",
-            "-p 1:1/x image",
-            "--network lan image",
-            "--gpus 1 image",
-            "--network none -p 1:1 image",
-        ] {
-            assert!(parse_run(&args(bad)).is_err(), "{bad}");
-        }
-        assert!(!parse_run(&args("--network none image")).unwrap().0.network);
     }
 }

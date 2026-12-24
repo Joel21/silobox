@@ -6,9 +6,11 @@ mod store;
 
 pub use reference::Reference;
 pub use registry::{Platform, Registry};
-pub use store::{Digest, Store};
+pub use store::{Digest, Hashing, NewBlob, Store, Stored};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+
+use std::collections::BTreeMap;
 
 /// What can go wrong with an image.
 #[derive(Debug, thiserror::Error)]
@@ -45,7 +47,7 @@ pub enum Error {
 }
 
 /// A pointer to a blob.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Descriptor {
     /// Kind of document or layer.
@@ -57,7 +59,7 @@ pub struct Descriptor {
 }
 
 /// An image for one platform.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Manifest {
     /// Where its configuration is.
     pub config: Descriptor,
@@ -66,7 +68,7 @@ pub struct Manifest {
 }
 
 /// The parts of an image configuration silobox uses.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ImageConfig {
     /// `windows` or `linux`.
     #[serde(default)]
@@ -77,7 +79,7 @@ pub struct ImageConfig {
 }
 
 /// Defaults for the containers of an image.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct RunConfig {
     /// User the process runs as.
@@ -90,6 +92,34 @@ pub struct RunConfig {
     pub cmd: Option<Vec<String>>,
     /// Directory the process starts in.
     pub working_dir: String,
+    /// Shell for commands given as text, if it is not `cmd`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shell: Option<Vec<String>>,
+    /// How to know whether the program is well.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub healthcheck: Option<Healthcheck>,
+    /// Ports it listens on, such as `80/tcp`. Only information.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exposed_ports: Option<BTreeMap<String, serde_json::Value>>,
+    /// Free text for people and tools.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub labels: Option<BTreeMap<String, String>>,
+}
+
+/// A command that says whether a program is well. Times are in nanoseconds; 0 means the default.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct Healthcheck {
+    /// `NONE`; `CMD` and the arguments; or `CMD-SHELL` and a line for the shell.
+    pub test: Vec<String>,
+    /// Time between checks; 30 s by default.
+    pub interval: u64,
+    /// Time a check may take; 30 s by default.
+    pub timeout: u64,
+    /// Time in which failures do not count.
+    pub start_period: u64,
+    /// Failures in a row that mean it is not well; 3 by default.
+    pub retries: u32,
 }
 
 /// An image whose blobs are all in the store.

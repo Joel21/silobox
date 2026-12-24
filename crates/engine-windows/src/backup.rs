@@ -9,11 +9,15 @@ use std::ptr::null_mut;
 
 use windows_sys::Win32::Storage::FileSystem::BackupWrite;
 
-const BACKUP_DATA: u32 = 1;
-const BACKUP_EA_DATA: u32 = 2;
-const BACKUP_SECURITY_DATA: u32 = 3;
-const BACKUP_ALTERNATE_DATA: u32 = 4;
-const BACKUP_REPARSE_DATA: u32 = 8;
+pub(crate) const BACKUP_DATA: u32 = 1;
+pub(crate) const BACKUP_EA_DATA: u32 = 2;
+pub(crate) const BACKUP_SECURITY_DATA: u32 = 3;
+pub(crate) const BACKUP_ALTERNATE_DATA: u32 = 4;
+pub(crate) const BACKUP_REPARSE_DATA: u32 = 8;
+pub(crate) const BACKUP_SPARSE_BLOCK: u32 = 9;
+
+const MOUNT_POINT: u32 = 0xA000_0003;
+const SYMLINK: u32 = 0xA000_000C;
 
 /// A file being restored.
 struct Restored {
@@ -76,7 +80,10 @@ impl BackupWriter {
         self.small(BACKUP_SECURITY_DATA, descriptor)
     }
 
-    pub(crate) fn extended_attributes(&mut self, list: &[(&str, Vec<u8>)]) -> io::Result<()> {
+    pub(crate) fn extended_attributes(
+        &mut self,
+        list: &[(impl AsRef<str>, Vec<u8>)],
+    ) -> io::Result<()> {
         self.small(BACKUP_EA_DATA, &encode_attributes(list)?)
     }
 
@@ -193,9 +200,10 @@ fn too_long<T>(_: T) -> io::Error {
 }
 
 /// A list of `FILE_FULL_EA_INFORMATION`.
-fn encode_attributes(list: &[(&str, Vec<u8>)]) -> io::Result<Vec<u8>> {
+fn encode_attributes(list: &[(impl AsRef<str>, Vec<u8>)]) -> io::Result<Vec<u8>> {
     let mut out = Vec::new();
     for (i, (name, value)) in list.iter().enumerate() {
+        let name = name.as_ref();
         let size = 8 + name.len() + 1 + value.len();
         let padded = size.next_multiple_of(4);
         let next = if i + 1 == list.len() { 0 } else { padded };
@@ -213,8 +221,6 @@ fn encode_attributes(list: &[(&str, Vec<u8>)]) -> io::Result<Vec<u8>> {
 
 /// `REPARSE_DATA_BUFFER` for a symbolic link or a mount point.
 fn encode_reparse(target: &str, mount_point: bool) -> io::Result<Vec<u8>> {
-    const MOUNT_POINT: u32 = 0xA000_0003;
-    const SYMLINK: u32 = 0xA000_000C;
     let drive = target
         .as_bytes()
         .first()
@@ -252,6 +258,59 @@ fn encode_reparse(target: &str, mount_point: bool) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
+fn malformed() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "metadata that makes no sense")
+}
+
+/// The inverse of [`encode_attributes`].
+pub(crate) fn decode_attributes(mut list: &[u8]) -> io::Result<Vec<(String, Vec<u8>)>> {
+    let mut out = Vec::new();
+    while !list.is_empty() {
+        let entry = (|| {
+            let next = u32::from_le_bytes(list.get(..4)?.try_into().ok()?) as usize;
+            let name_length = usize::from(*list.get(5)?);
+            let length = usize::from(u16::from_le_bytes(list.get(6..8)?.try_into().ok()?));
+            let name = list.get(8..8 + name_length)?;
+            let value = list.get(9 + name_length..9 + name_length + length)?;
+            let name = std::str::from_utf8(name).ok()?.to_owned();
+            Some((next, (name, value.to_vec())))
+        })();
+        let (next, attribute) = entry.ok_or_else(malformed)?;
+        out.push(attribute);
+        if next == 0 {
+            break;
+        }
+        list = list.get(next..).ok_or_else(malformed)?;
+    }
+    Ok(out)
+}
+
+/// Where a `REPARSE_DATA_BUFFER` leads, and whether it is a mount point and not a link.
+pub(crate) fn decode_reparse(data: &[u8]) -> io::Result<(String, bool)> {
+    let short = |at: usize| {
+        data.get(at..at + 2)
+            .map(|b| usize::from(u16::from_le_bytes([b[0], b[1]])))
+    };
+    (|| {
+        let tag = u32::from_le_bytes(data.get(..4)?.try_into().ok()?);
+        let names = match tag {
+            MOUNT_POINT => 16,
+            SYMLINK => 20,
+            _ => return None,
+        };
+        let start = names + short(12)?;
+        let print = data.get(start..start + short(14)?)?;
+        let units = print
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| u16::from_le_bytes(*b))
+            .collect::<Vec<_>>();
+        Some((String::from_utf16(&units).ok()?, tag == MOUNT_POINT))
+    })()
+    .ok_or_else(malformed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -282,6 +341,23 @@ mod tests {
             let length = u16::from_le_bytes([out[4], out[5]]);
             assert_eq!(usize::from(length) + 8, out.len());
         }
+    }
+
+    #[test]
+    fn what_is_encoded_can_be_decoded() {
+        let list = vec![("A".to_owned(), vec![1, 2]), ("BC".to_owned(), vec![3])];
+        assert_eq!(
+            decode_attributes(&encode_attributes(&list).unwrap()).unwrap(),
+            list
+        );
+        assert!(decode_attributes(&[1, 2]).is_err());
+        for (target, mount_point) in [("a", false), (r"C:\x", false), (r"C:\x", true)] {
+            assert_eq!(
+                decode_reparse(&encode_reparse(target, mount_point).unwrap()).unwrap(),
+                (target.to_owned(), mount_point)
+            );
+        }
+        assert!(decode_reparse(&[0; 40]).is_err());
     }
 
     #[test]

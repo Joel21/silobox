@@ -164,6 +164,21 @@ pub fn enable_layer_privileges() -> Result<(), Error> {
 /// trusted by an administrator later, so other users must not be able to plant files in it.
 /// An existing directory is left as it is.
 pub fn create_private_dir(path: &Path) -> Result<(), Error> {
+    create_dir_with(path, "O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")
+}
+
+/// Creates a directory for the data of containers, which their two standard users can also
+/// change. An existing directory is left as it is.
+pub fn create_volume_dir(path: &Path) -> Result<(), Error> {
+    // The two last ones are ContainerAdministrator and ContainerUser. 0x1301bf is "modify".
+    create_dir_with(
+        path,
+        "O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)\
+         (A;OICI;FA;;;S-1-5-93-2-1)(A;OICI;0x1301bf;;;S-1-5-93-2-2)",
+    )
+}
+
+fn create_dir_with(path: &Path, permissions: &str) -> Result<(), Error> {
     if path.is_dir() {
         return Ok(());
     }
@@ -175,7 +190,7 @@ pub fn create_private_dir(path: &Path) -> Result<(), Error> {
     // SAFETY: the text is NUL-terminated and the descriptor pointer is writable.
     let parsed = unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            wide("O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)").as_ptr(),
+            wide(permissions).as_ptr(),
             SDDL_REVISION_1,
             &mut attributes.lpSecurityDescriptor,
             null_mut(),

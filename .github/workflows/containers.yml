@@ -1,0 +1,50 @@
+# Runs real containers on a Windows Server that GitHub lends, and says whether it has Hyper-V.
+name: Containers
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ["crates/**", "Cargo.*", ".cargo/**", ".github/workflows/containers.yml"]
+
+jobs:
+  run:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked
+      - name: What this computer has
+        run: |
+          Get-WindowsFeature Containers, Hyper-V | Format-Table Name, InstallState
+          Get-WindowsOptionalFeature -Online | Where-Object FeatureName -match 'Hyper|VirtualMachine|Subsystem-Linux|^Containers$' | Format-Table FeatureName, State
+          "HypervisorPresent: $((Get-CimInstance Win32_ComputerSystem).HypervisorPresent)"
+          bcdedit /enum '{current}' | Select-String hypervisor
+          Get-Service vmms, vmcompute, hns -ErrorAction Ignore | Format-Table Name, Status
+          target\release\silobox.exe doctor
+          exit 0
+      - name: Containers
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          Set-Alias sb "$pwd\target\release\silobox.exe"
+          $image = 'nanoserver:ltsc2025'
+          $text = sb run $image cmd /c 'echo hello& ping -n 1 -w 1 127.0.0.1 >nul'
+          if ($text -notmatch 'hello') { throw $text }
+          sb run -d --name one $image cmd /c 'echo log line& ping -t 127.0.0.1 >nul'
+          sb ps
+          if ((sb exec one cmd /c 'echo inside') -notmatch 'inside') { throw 'exec' }
+          if ((sb logs one) -notmatch 'log line') { throw 'logs' }
+          sb rm -f one
+          New-Item -ItemType Directory context | Out-Null
+          'copied' | Set-Content context\file.txt
+          "FROM $image`nCOPY file.txt C:\file.txt`nUSER ContainerAdministrator`nRUN echo made> C:\made.txt`nCMD type C:\file.txt C:\made.txt" | Set-Content context\Dockerfile
+          sb build -t test context
+          $text = (sb run --network none test) -join ' '
+          if ($text -notmatch 'copied' -or $text -notmatch 'made') { throw $text }
+          if (sb ps -a -q) { throw 'something is left' }

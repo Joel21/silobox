@@ -1,9 +1,11 @@
 //! The writable layer of a container, and the view that joins it with the image.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use windows_sys::core::GUID;
 
+use crate::export::write_tar;
 use crate::timing::mark;
 use crate::win::{Error, check, wide};
 
@@ -23,6 +25,7 @@ struct LayerDescriptor {
 windows_link::link!("vmcompute.dll" "system" fn NameToGuid(name: *const u16, id: *mut GUID) -> i32);
 windows_link::link!("vmcompute.dll" "system" fn CreateSandboxLayer(info: *const DriverInfo, id: *const u16, parent: usize, layers: *const LayerDescriptor, count: u32) -> i32);
 windows_link::link!("vmcompute.dll" "system" fn ImportLayer(info: *const DriverInfo, id: *const u16, path: *const u16, layers: *const LayerDescriptor, count: u32) -> i32);
+windows_link::link!("vmcompute.dll" "system" fn ExportLayer(info: *const DriverInfo, id: *const u16, path: *const u16, layers: *const LayerDescriptor, count: u32) -> i32);
 windows_link::link!("vmcompute.dll" "system" fn ActivateLayer(info: *const DriverInfo, id: *const u16) -> i32);
 windows_link::link!("vmcompute.dll" "system" fn PrepareLayer(info: *const DriverInfo, id: *const u16, layers: *const LayerDescriptor, count: u32) -> i32);
 windows_link::link!("vmcompute.dll" "system" fn GetLayerMountPath(info: *const DriverInfo, id: *const u16, length: *mut usize, buffer: *mut u16) -> i32);
@@ -116,8 +119,10 @@ enum Stage {
     Prepared,
 }
 
-/// The writable layer of one container, mounted. Dropping it unmounts and deletes it.
+/// The writable layer of one container, mounted. Dropping it unmounts it and, unless it is
+/// [kept](Scratch::keep), deletes it.
 pub struct Scratch {
+    keep: bool,
     path: Vec<u16>,
     stage: Stage,
     volume: String,
@@ -139,8 +144,24 @@ impl Scratch {
             })
         })?;
         mark("CreateSandboxLayer");
+        Self::mount(id, &layers, parents, false)
+    }
+
+    /// Mounts again the layer in `path`, made earlier over the same `parents`. It is kept if
+    /// this fails.
+    pub fn open(path: &Path, parents: &[PathBuf]) -> Result<Self, Error> {
+        Self::mount(wide(path), &Parents::new(parents)?, parents, true)
+    }
+
+    fn mount(
+        path: Vec<u16>,
+        layers: &Parents,
+        parents: &[PathBuf],
+        keep: bool,
+    ) -> Result<Self, Error> {
         let mut scratch = Self {
-            path: id,
+            keep,
+            path,
             stage: Stage::Created,
             volume: String::new(),
             parents: layers
@@ -182,6 +203,43 @@ impl Scratch {
         Ok(String::from_utf16_lossy(&buffer[..end]))
     }
 
+    /// Makes it stay on disk when dropped, for [`Scratch::open`].
+    pub fn keep(&mut self) {
+        self.keep = true;
+    }
+
+    /// Writes what changed over the parents to `out`, as the tar of a layer, and deletes the
+    /// container's own. `staging` is a directory to use meanwhile, which must not exist. The
+    /// container must have ended. Directories of the root called as in `skip` are left out.
+    pub fn export(mut self, staging: &Path, skip: &[&str], out: impl Write) -> Result<(), Error> {
+        let id = self.path.as_ptr();
+        // SAFETY: the path is NUL-terminated and the layer is prepared.
+        check("UnprepareLayer", unsafe {
+            with_driver(|d| UnprepareLayer(d, id))
+        })?;
+        self.stage = Stage::Active;
+        let paths: Vec<_> = self.parents.iter().map(|(_, path)| path.clone()).collect();
+        let parents = Parents::new(&paths)?;
+        std::fs::create_dir(staging)?;
+        // SAFETY: the driver, the NUL-terminated paths and the descriptors outlive the call.
+        let exported = check("ExportLayer", unsafe {
+            with_driver(|d| {
+                ExportLayer(
+                    d,
+                    id,
+                    wide(staging).as_ptr(),
+                    parents.layers.as_ptr(),
+                    parents.count(),
+                )
+            })
+        });
+        mark("ExportLayer");
+        let result = exported.and_then(|()| write_tar(staging, skip, out));
+        mark("layer to tar");
+        std::fs::remove_dir_all(staging)?;
+        result
+    }
+
     /// Leaves it mounted, for [`discard_abandoned`] to delete.
     pub fn leave(self) {
         std::mem::forget(self);
@@ -221,6 +279,9 @@ impl Drop for Scratch {
                 with_driver(|d| DeactivateLayer(d, id))
             });
         }
+        if self.keep {
+            return;
+        }
         // SAFETY: the path is NUL-terminated and names the layer this value created.
         report("DestroyLayer", unsafe {
             with_driver(|d| DestroyLayer(d, id))
@@ -230,14 +291,19 @@ impl Drop for Scratch {
 
 /// Unmounts and deletes the scratch layer of a container whose silobox died.
 pub fn discard_abandoned(path: &Path) -> Result<(), Error> {
+    unmount_abandoned(path);
+    destroy_layer(path)
+}
+
+/// Unmounts the scratch layer in `path` if a silobox that died left it mounted.
+pub fn unmount_abandoned(path: &Path) {
     let id = wide(path);
-    // How far it got is unknown, so the first two may fail; the last one decides.
+    // How far it got is unknown, so these may fail; whatever comes next decides.
     // SAFETY: the driver and the NUL-terminated path outlive the calls.
     unsafe {
         with_driver(|d| UnprepareLayer(d, id.as_ptr()));
         with_driver(|d| DeactivateLayer(d, id.as_ptr()));
     }
-    destroy_layer(path)
 }
 
 /// Deletes a layer from disk. Its files belong to the system, so an ordinary delete fails.

@@ -1,0 +1,519 @@
+//! Where silobox keeps images and containers.
+
+use std::fs::{self, File};
+use std::io::{self, BufReader, Cursor, Read};
+use std::os::windows::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
+
+use flate2::read::GzDecoder;
+use serde::{Deserialize, Serialize};
+use silobox_engine_windows::{
+    Staged, create_private_dir, create_volume_dir, delete_network, destroy_layer,
+    discard_abandoned, discard_connection, enable_layer_privileges, import, unmount_abandoned,
+};
+use silobox_host::Host;
+use silobox_oci::{Descriptor, Digest, Image, Platform, Reference, Registry, Store};
+
+use crate::Failure;
+use crate::record::{Record, now};
+
+/// Files beside a container's directory.
+const BESIDE: [&str; 4] = ["json", "log", "log.old", "stop"];
+
+/// Where silobox keeps everything.
+#[derive(Clone)]
+pub struct Home(PathBuf);
+
+impl Home {
+    /// `%ProgramData%\silobox`, closed to other users.
+    pub fn open() -> Result<Self, Failure> {
+        let base = std::env::var_os("ProgramData").ok_or("ProgramData is not set")?;
+        let root = PathBuf::from(base).join("silobox");
+        // Also the check for administrator rights, before anything is downloaded.
+        enable_layer_privileges()?;
+        create_private_dir(&root)?;
+        for name in ["layers", "containers", "volumes", "cache", "build"] {
+            fs::create_dir_all(root.join(name))?;
+        }
+        Ok(Self(root))
+    }
+
+    /// The images.
+    pub fn store(&self) -> Result<Store, Failure> {
+        Ok(Store::open(&self.0)?)
+    }
+
+    /// Downloads what is missing of an image.
+    pub fn pull(&self, reference: &Reference) -> Result<Image, Failure> {
+        let platform = Platform {
+            os: "windows".into(),
+            architecture: match std::env::consts::ARCH {
+                "x86_64" => "amd64",
+                "aarch64" => "arm64",
+                other => other,
+            }
+            .into(),
+            max_build: Some(Host::build_number()),
+        };
+        Ok(
+            Registry::new().pull(reference, &platform, &self.store()?, |layer| {
+                eprintln!(
+                    "silobox: downloading {} ({} MB)",
+                    &layer.digest.hex()[..12],
+                    layer.size / 1_000_000
+                );
+            })?,
+        )
+    }
+
+    /// The image `reference`, downloaded if it is not here.
+    pub fn image(&self, reference: &Reference) -> Result<Image, Failure> {
+        match self.store()?.image(reference)? {
+            Some(image) => Ok(image),
+            None => self.pull(reference),
+        }
+    }
+
+    /// Held for short changes to what all containers share, by one silobox at a time.
+    pub fn lock(&self) -> Result<File, Failure> {
+        let file = File::create(self.0.join("lock"))?;
+        file.lock()?;
+        Ok(file)
+    }
+
+    /// Held while images and layers are being used that nothing refers to yet, so that
+    /// [`Home::prune`] does not delete them.
+    pub fn using(&self) -> Result<File, Failure> {
+        let file = File::create(self.0.join("using"))?;
+        file.lock_shared()?;
+        Ok(file)
+    }
+
+    /// Directories of the image's layers, nearest first, unpacking what is missing.
+    pub fn layers(&self, layers: &[Descriptor]) -> Result<Vec<PathBuf>, Failure> {
+        let _lock = self.lock()?;
+        let store = self.store()?;
+        let ids: Vec<_> = chain(layers).collect();
+        let nearest_first: Vec<_> = ids.iter().rev().map(|id| self.layer(id)).collect();
+        // A layer cannot be unpacked elsewhere and renamed: Windows writes the absolute path of
+        // one of its virtual disks into another. So a mark beside it says it is whole.
+        let is_ready = |target: &Path| target.with_extension("ready").is_file();
+        let missing: Vec<_> = layers
+            .iter()
+            .zip(&ids)
+            .map(|(layer, id)| (layer, self.layer(id)))
+            .enumerate()
+            .filter(|(_, (_, target))| !is_ready(target))
+            .collect();
+        for (_, (layer, target)) in &missing {
+            if target.is_dir() {
+                destroy_layer(target)?;
+            }
+            eprintln!("silobox: unpacking {}", &layer.digest.hex()[..12]);
+        }
+        let open = |layer: &Descriptor| -> Result<Box<dyn Read>, Failure> {
+            let blob = File::open(store.path(&layer.digest))?;
+            open_layer(&layer.media_type, BufReader::with_capacity(1 << 20, blob))
+        };
+        thread::scope(|scope| {
+            // The files of the upper layers are prepared while the lower ones are finished.
+            let (sender, staged) = mpsc::sync_channel(1);
+            let upper: Vec<_> = missing.iter().filter(|(i, _)| *i > 0).collect();
+            scope.spawn(move || {
+                for (_, (layer, target)) in upper {
+                    let result = open(layer)
+                        .and_then(|source| Ok(Staged::unpack(source, target)?))
+                        .map_err(|e| e.to_string());
+                    if sender.send(result).is_err() {
+                        return;
+                    }
+                }
+            });
+            for (i, (layer, target)) in &missing {
+                let parents = &nearest_first[layers.len() - i..];
+                if *i == 0 {
+                    import(open(layer)?, target, parents)?;
+                } else {
+                    staged
+                        .recv()
+                        .map_err(|_| "a layer could not be unpacked")??
+                        .finish(parents)?;
+                }
+                File::create(target.with_extension("ready"))?;
+            }
+            Ok::<_, Failure>(())
+        })?;
+        if nearest_first.is_empty() {
+            return Err("the image has no layers".into());
+        }
+        Ok(nearest_first)
+    }
+
+    /// Where the layer with this identifier is, or would be.
+    pub fn layer(&self, id: &Digest) -> PathBuf {
+        self.0.join("layers").join(id.hex())
+    }
+
+    /// Where a container is, or would be.
+    pub fn container(&self, id: &str) -> PathBuf {
+        self.0.join("containers").join(id)
+    }
+
+    /// Where the result of the build step with this key is noted, or would be.
+    pub fn cached(&self, key: &Digest) -> PathBuf {
+        self.0.join("cache").join(key.hex())
+    }
+
+    /// A directory for something being built.
+    pub fn build(&self, name: &str) -> PathBuf {
+        self.0.join("build").join(name)
+    }
+
+    /// The directory of the volume `name`, made if it is not there.
+    pub fn volume(&self, name: &str) -> Result<PathBuf, Failure> {
+        let path = self.volume_path(name)?;
+        create_volume_dir(&path)?;
+        Ok(path)
+    }
+
+    fn volume_path(&self, name: &str) -> Result<PathBuf, Failure> {
+        if !is_name(name) {
+            return Err(format!("not a name for a volume: {name}").into());
+        }
+        Ok(self.0.join("volumes").join(name))
+    }
+
+    /// Names of the volumes.
+    pub fn volumes(&self) -> Result<Vec<String>, Failure> {
+        let mut names = Vec::new();
+        for entry in fs::read_dir(self.0.join("volumes"))? {
+            names.extend(entry?.file_name().into_string());
+        }
+        names.sort();
+        Ok(names)
+    }
+
+    /// Deletes a volume that no container has.
+    pub fn remove_volume(&self, name: &str) -> Result<(), Failure> {
+        let _lock = self.lock()?;
+        let path = self.volume_path(name)?;
+        if !path.is_dir() {
+            return Err(format!("no such volume: {name}").into());
+        }
+        for record in self.records()? {
+            let folders = &record.settings.resources.folders;
+            if !record.is_leaving() && folders.iter().any(|f| Path::new(&f.host_path) == path) {
+                return Err(format!("{name} is used by {}", record.title()).into());
+            }
+        }
+        insist(|| Ok(fs::remove_dir_all(&path)?))
+    }
+
+    /// The records of all containers, oldest first. A damaged one is only reported.
+    pub fn records(&self) -> Result<Vec<Record>, Failure> {
+        let mut records = Vec::new();
+        for entry in fs::read_dir(self.0.join("containers"))? {
+            let path = entry?.path();
+            if path.extension().is_some_and(|e| e == "json") {
+                match Record::load(&path) {
+                    Ok(record) => records.extend(record),
+                    Err(e) => eprintln!("silobox: {}: {e}", path.display()),
+                }
+            }
+        }
+        records.sort_by(|a, b| (a.created, &a.id).cmp(&(b.created, &b.id)));
+        Ok(records)
+    }
+
+    /// The container called `name`, or whose identifier starts so.
+    pub fn find(&self, name: &str) -> Result<Record, Failure> {
+        let mut records = self.records()?;
+        if let Some(i) = records
+            .iter()
+            .rposition(|r| r.name.as_deref() == Some(name))
+        {
+            return Ok(records.swap_remove(i));
+        }
+        records.retain(|r| !name.is_empty() && r.id.starts_with(name));
+        match records.len() {
+            0 => Err(format!("no such container: {name}").into()),
+            1 => Ok(records.remove(0)),
+            _ => Err(format!("several containers start with {name}").into()),
+        }
+    }
+
+    /// Deletes a container that nobody is looking after, whose lock the caller holds.
+    pub fn discard(&self, id: &str) -> Result<(), Failure> {
+        let path = self.container(id);
+        if path.is_dir() {
+            // It may still be stopping, and then it cannot be deleted yet.
+            insist(|| {
+                discard_connection(number(id)?)?;
+                Ok(discard_abandoned(&path)?)
+            })?;
+        }
+        for extension in BESIDE {
+            match fs::remove_file(path.with_extension(extension)) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Unmounts what a silobox that was killed left of a container to be kept.
+    pub fn recover(&self, id: &str) -> Result<(), Failure> {
+        insist(|| Ok(discard_connection(number(id)?)?))?;
+        unmount_abandoned(&self.container(id));
+        Ok(())
+    }
+
+    /// Deletes the containers whose silobox was killed, unless they are to be kept. A living
+    /// one keeps its lock open.
+    pub fn sweep(&self) -> Result<(), Failure> {
+        let _lock = self.lock()?;
+        for entry in fs::read_dir(self.0.join("containers"))? {
+            let path = entry?.path();
+            let Some(id) = path.file_stem().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let container = self.container(id);
+            // Its other files are looked at with the directory, if it is there.
+            if (path != container && container.is_dir()) || is_attended(&container) {
+                continue;
+            }
+            let record = Record::load(&container).ok().flatten();
+            // One that has just been written down is about to get its lock.
+            if record.is_some_and(|r| r.keep || now() < r.created + 60) {
+                continue;
+            }
+            if let Ok(_lock) = lock_container(&container)
+                && let Err(e) = self.discard(id)
+            {
+                eprintln!("silobox: deleting an abandoned container: {e}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Deletes layers and blobs that no image or container uses, and the network if there are
+    /// no containers. Returns the bytes of the blobs, all that is quick to count.
+    pub fn prune(&self) -> Result<u64, Failure> {
+        let using = File::create(self.0.join("using"))?;
+        if using.try_lock().is_err() {
+            return Err("another silobox is using images; try later".into());
+        }
+        self.sweep()?;
+        let _lock = self.lock()?;
+        let store = self.store()?;
+        let records = self.records()?;
+        let mut used: Vec<PathBuf> = records.iter().flat_map(|r| r.layers.clone()).collect();
+        for stored in store.images()? {
+            used.extend(chain(&stored.image.manifest.layers).map(|id| self.layer(&id)));
+        }
+        for entry in fs::read_dir(self.0.join("layers"))? {
+            let path = entry?.path();
+            let layer = path.with_extension("");
+            if used.contains(&layer) {
+                continue;
+            }
+            if path == layer {
+                // First the mark, so that half a layer is never taken for a whole one.
+                match fs::remove_file(path.with_extension("ready")) {
+                    Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+                    _ => destroy_layer(&path)?,
+                }
+            } else if path.is_dir() {
+                fs::remove_dir_all(&path)?;
+            } else if !layer.is_dir() && path.exists() {
+                fs::remove_file(&path)?;
+            }
+        }
+        // Nothing is being built, or `using` would be taken.
+        for entry in fs::read_dir(self.0.join("build"))? {
+            fs::remove_dir_all(entry?.path())?;
+        }
+        if records.is_empty() {
+            delete_network()?;
+        }
+        let freed = store.collect()?;
+        for entry in fs::read_dir(self.0.join("cache"))? {
+            let path = entry?.path();
+            let step = fs::read(&path)
+                .ok()
+                .and_then(|text| serde_json::from_slice::<Made>(&text).ok());
+            if !step.is_some_and(|s| store.contains(&s.layer.digest)) {
+                fs::remove_file(&path)?;
+            }
+        }
+        Ok(freed)
+    }
+}
+
+/// A layer made by a build step.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Made {
+    /// The layer, compressed.
+    pub layer: Descriptor,
+    /// Digest of its tar.
+    pub diff_id: Digest,
+}
+
+/// Identifiers of the layers, from the base up.
+pub fn chain(layers: &[Descriptor]) -> impl Iterator<Item = Digest> {
+    layers
+        .iter()
+        .scan(None, |parent: &mut Option<Digest>, layer| {
+            let id = match parent {
+                Some(parent) => layer.digest.on(parent),
+                None => layer.digest.clone(),
+            };
+            *parent = Some(id.clone());
+            Some(id)
+        })
+}
+
+/// Repeats what fails while a container is still stopping, for up to 10 seconds.
+fn insist(f: impl Fn() -> Result<(), Failure>) -> Result<(), Failure> {
+    for _ in 0..200 {
+        if f().is_ok() {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    f()
+}
+
+/// The number that the identifier of a container is.
+pub fn number(id: &str) -> Result<u128, Failure> {
+    Ok(u128::from_str_radix(id, 16)?)
+}
+
+/// Whether `text` can name a container or a volume.
+pub fn is_name(text: &str) -> bool {
+    text.len() <= 63
+        && text.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && !text.ends_with('.')
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+/// Whether a silobox is looking after the container in `path`. Its lock exists only while it
+/// is open.
+pub fn is_attended(path: &Path) -> bool {
+    path.with_extension("lock").exists()
+}
+
+/// Marks the container in `path` as in use. Windows lets go of the mark when silobox ends, in
+/// whatever way.
+pub fn lock_container(path: &Path) -> io::Result<File> {
+    const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+    const DELETE_AND_WRITE: u32 = 0x0001_0000 | 0x4000_0000;
+    File::options()
+        .access_mode(DELETE_AND_WRITE)
+        .write(true)
+        .create(true)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+        .open(path.with_extension("lock"))
+}
+
+fn open_layer(
+    media_type: &str,
+    blob: impl Read + Send + 'static,
+) -> Result<Box<dyn Read>, Failure> {
+    if media_type.ends_with("gzip") {
+        Ok(Box::new(Ahead::new(GzDecoder::new(blob))))
+    } else if media_type.ends_with("tar") {
+        Ok(Box::new(blob))
+    } else {
+        Err(format!("layers of type {media_type} are not supported yet").into())
+    }
+}
+
+/// Reads from another thread, so that decompressing and using the result overlap.
+struct Ahead {
+    pieces: mpsc::Receiver<io::Result<Vec<u8>>>,
+    piece: Cursor<Vec<u8>>,
+}
+
+impl Ahead {
+    fn new(mut source: impl Read + Send + 'static) -> Self {
+        const PIECE: u64 = 1 << 20;
+        let (sender, pieces) = mpsc::sync_channel(16);
+        // Ends when the source does, or when nobody receives.
+        thread::spawn(move || {
+            loop {
+                let mut piece = Vec::with_capacity(PIECE as usize);
+                let result = (&mut source).take(PIECE).read_to_end(&mut piece);
+                let last = !matches!(result, Ok(1..));
+                if sender.send(result.map(|_| piece)).is_err() || last {
+                    return;
+                }
+            }
+        });
+        Self {
+            pieces,
+            piece: Cursor::default(),
+        }
+    }
+}
+
+impl Read for Ahead {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        loop {
+            match self.piece.read(buffer)? {
+                0 if !buffer.is_empty() => {}
+                n => return Ok(n),
+            }
+            match self.pieces.recv() {
+                Ok(piece) => self.piece = Cursor::new(piece?),
+                Err(_) => return Ok(0),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_container_in_use_cannot_be_locked_again() {
+        let path = std::env::temp_dir().join(format!("silobox-lock-{}", std::process::id()));
+        let lock = lock_container(&path).unwrap();
+        assert!(lock_container(&path).is_err());
+        assert!(is_attended(&path));
+        assert!(fs::remove_file(path.with_extension("lock")).is_err());
+        drop(lock);
+        assert!(!is_attended(&path));
+    }
+
+    #[test]
+    fn reading_ahead_changes_nothing() {
+        let data: Vec<u8> = (0..3_000_000u32).map(|n| (n % 251) as u8).collect();
+        let mut out = Vec::new();
+        Ahead::new(Cursor::new(data.clone()))
+            .read_to_end(&mut out)
+            .unwrap();
+        assert!(out == data);
+        // One that is not read to its end is no trouble.
+        let mut one = [0];
+        Ahead::new(io::repeat(7)).read_exact(&mut one).unwrap();
+        assert_eq!(one, [7]);
+    }
+
+    #[test]
+    fn names_are_safe_as_files_and_as_hosts() {
+        for good in ["web", "a", "db-1", "my_app.web", "0"] {
+            assert!(is_name(good), "{good}");
+        }
+        for bad in ["", ".", "..", "-x", "a/b", r"a\b", "a:b", "a b", "a.", "ñ"] {
+            assert!(!is_name(bad), "{bad}");
+        }
+    }
+}

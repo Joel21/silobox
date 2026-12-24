@@ -1,0 +1,404 @@
+//! The commands about containers and images that already exist.
+
+use std::collections::BTreeMap;
+use std::io::Write as _;
+use std::process::ExitCode;
+use std::thread;
+use std::time::Duration;
+
+use silobox_engine_windows::{System, Terminal, Usage, catch_interrupts, interrupted};
+use silobox_oci::Reference;
+
+use crate::Failure;
+use crate::attach::{Output, attend, raw};
+use crate::container::exit_code;
+use crate::home::{Home, is_attended, lock_container};
+use crate::log;
+use crate::quote;
+use crate::record::{Record, Status, now};
+
+/// Time a container has to end after being asked to.
+pub const GRACE: u64 = 10;
+
+/// What to run in a container that exists.
+#[derive(Debug, Default, PartialEq)]
+pub struct Exec {
+    /// Its name or identifier.
+    pub container: String,
+    /// The program and its arguments.
+    pub command: Vec<String>,
+    /// Pass input on.
+    pub interactive: bool,
+    /// Give it a terminal.
+    pub terminal: bool,
+    /// User to run as, instead of the container's.
+    pub user: Option<String>,
+    /// Directory to start in, instead of the container's.
+    pub directory: Option<String>,
+    /// Variables added to those of the container.
+    pub environment: BTreeMap<String, String>,
+}
+
+impl Home {
+    /// Whether the container is running. A record alone may be from a silobox that was killed.
+    pub fn is_running(&self, record: &Record) -> bool {
+        record.state.status == Status::Running && is_attended(&self.container(&record.id))
+    }
+
+    /// Whether the container goes on. If its program has ended and it is only being put away,
+    /// waits until that is done.
+    pub fn is_going_on(&self, record: &Record) -> Result<bool, Failure> {
+        let path = self.container(&record.id);
+        while is_attended(&path) {
+            // It may also be about to start again, and then it says so in a moment.
+            match Record::load(&path)? {
+                Some(record) if record.state.status != Status::Exited => return Ok(true),
+                _ => thread::sleep(Duration::from_millis(20)),
+            }
+        }
+        Ok(false)
+    }
+
+    /// Lists containers: the running ones, or `all`.
+    pub fn ps(&self, all: bool, quiet: bool) -> Result<(), Failure> {
+        self.list(all, quiet, None)
+    }
+
+    /// Lists the containers of a group, or all.
+    pub fn ps_of(&self, group: Option<&str>) -> Result<(), Failure> {
+        self.list(true, false, group)
+    }
+
+    fn list(&self, all: bool, quiet: bool, group: Option<&str>) -> Result<(), Failure> {
+        let mut rows =
+            vec![["CONTAINER", "IMAGE", "COMMAND", "STATUS", "PORTS", "NAME"].map(String::from)];
+        for record in self.records()? {
+            if group.is_some() && record.settings.group.as_deref() != group {
+                continue;
+            }
+            let attended = is_attended(&self.container(&record.id));
+            if !attended && !(all && record.keep) {
+                continue;
+            }
+            if quiet {
+                println!("{}", record.id);
+                continue;
+            }
+            let ports: Vec<_> = record
+                .settings
+                .ports
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            rows.push([
+                record.id[..12].into(),
+                record.image.clone(),
+                shorten(&record.process.command_line, 30),
+                status(&record, attended, now()),
+                ports.join(", "),
+                record.name.clone().unwrap_or_default(),
+            ]);
+        }
+        if !quiet {
+            print!("{}", table(&rows));
+        }
+        Ok(())
+    }
+
+    /// Prints what a container has written, and with `follow` what it goes on writing.
+    pub fn logs(&self, name: &str, follow: bool, timestamps: bool) -> Result<(), Failure> {
+        let path = self.container(&self.find(name)?.id);
+        catch_interrupts()?;
+        let follow = || follow && !interrupted() && is_attended(&path);
+        Ok(log::print(
+            &path.with_extension("log"),
+            timestamps,
+            &mut raw(false)?,
+            &mut raw(true)?,
+            follow,
+        )?)
+    }
+
+    /// Runs one more program in a container.
+    pub fn exec(&self, exec: &Exec) -> Result<ExitCode, Failure> {
+        let record = self.find(&exec.container)?;
+        if !self.is_running(&record) {
+            return Err(format!("{} is not running", record.title()).into());
+        }
+        let mut spec = record.process;
+        spec.command_line = quote::join(&exec.command);
+        if let Some(user) = &exec.user {
+            spec.user.clone_from(user);
+        }
+        if let Some(directory) = &exec.directory {
+            spec.working_directory.clone_from(directory);
+        }
+        for (name, value) in &exec.environment {
+            spec.environment
+                .retain(|old, _| !old.eq_ignore_ascii_case(name));
+            spec.environment.insert(name.clone(), value.clone());
+        }
+        spec.create_std_in_pipe = exec.interactive;
+        spec.create_std_err_pipe = !exec.terminal;
+        spec.emulate_console = exec.terminal;
+        spec.console_size = None;
+        let terminal = exec.terminal.then(Terminal::take).transpose()?;
+        if terminal.is_some() {
+            spec.console_size = Terminal::size();
+        }
+        catch_interrupts()?;
+        let system = System::open(&record.id)?;
+        let mut process = system.spawn(&spec)?;
+        let killer = process.killer();
+        let (exit, _) = attend(
+            &mut process,
+            &Output::Here,
+            terminal.as_ref(),
+            interrupted,
+            || {
+                // If it has just ended, there is nothing to end.
+                let _ = killer.terminate();
+            },
+        )?;
+        if interrupted() {
+            return Ok(ExitCode::from(130));
+        }
+        Ok(exit_code(exit))
+    }
+
+    /// Ends a container, giving it `seconds` to do so by itself.
+    pub fn stop(&self, record: &Record, seconds: u64) -> Result<(), Failure> {
+        let path = self.container(&record.id);
+        if !is_attended(&path) {
+            return Ok(());
+        }
+        std::fs::write(path.with_extension("stop"), seconds.to_string())?;
+        // Taking the storage and the network away has its own time.
+        for _ in 0..(seconds + 60) * 20 {
+            if !is_attended(&path) {
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        Err(format!("{} does not stop", record.title()).into())
+    }
+
+    /// Deletes a container, and with `force` even one that is running.
+    pub fn remove(&self, record: &Record, force: bool) -> Result<(), Failure> {
+        let path = self.container(&record.id);
+        if self.is_going_on(record)? {
+            if !force {
+                return Err(format!("{} is running; stop it, or use -f", record.title()).into());
+            }
+            self.stop(record, 0)?;
+        }
+        let _lock = lock_container(&path)?;
+        self.discard(&record.id)
+    }
+
+    /// Waits until a container ends, and tells its exit code.
+    pub fn wait(&self, name: &str) -> Result<u32, Failure> {
+        let mut record = self.find(name)?;
+        let path = self.container(&record.id);
+        while is_attended(&path) {
+            thread::sleep(Duration::from_millis(50));
+            // If it is deleted when it ends, the last thing known stands.
+            if let Some(new) = Record::load(&path)? {
+                record = new;
+            }
+        }
+        record
+            .state
+            .exit_code
+            .ok_or_else(|| format!("{} did not say how it ended", record.title()).into())
+    }
+
+    /// Prints what the running containers use.
+    pub fn stats(&self) -> Result<(), Failure> {
+        const SAMPLE: Duration = Duration::from_millis(500);
+        let running: Vec<_> = self
+            .records()?
+            .into_iter()
+            .filter(|r| self.is_running(r))
+            .filter_map(|r| Some((System::open(&r.id).ok()?, r)))
+            .collect();
+        let sample = || -> Vec<Option<Usage>> {
+            running
+                .iter()
+                .map(|(system, _)| system.usage().ok())
+                .collect()
+        };
+        let before = sample();
+        thread::sleep(SAMPLE);
+        let mut rows = vec![["CONTAINER", "NAME", "CPU", "MEMORY"].map(String::from)];
+        for (((_, record), before), after) in running.iter().zip(before).zip(sample()) {
+            // One that has ended meanwhile is left out.
+            if let (Some(before), Some(after)) = (before, after) {
+                let time = after.uptime.saturating_sub(before.uptime).as_secs_f64();
+                let used = after.processor.saturating_sub(before.processor);
+                rows.push([
+                    record.id[..12].into(),
+                    record.name.clone().unwrap_or_default(),
+                    // Of one processor, so it can go over 100.
+                    format!("{:.1}%", 100.0 * used.as_secs_f64() / time.max(0.001)),
+                    size(after.memory),
+                ]);
+            }
+        }
+        print!("{}", table(&rows));
+        Ok(())
+    }
+
+    /// Lists the images.
+    pub fn list_images(&self, quiet: bool) -> Result<(), Failure> {
+        let mut rows = vec![["IMAGE", "ID", "SINCE", "SIZE"].map(String::from)];
+        for stored in self.store()?.images()? {
+            if quiet {
+                println!("{}", stored.name);
+                continue;
+            }
+            let since = stored
+                .since
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let manifest = &stored.image.manifest;
+            rows.push([
+                stored.name.clone(),
+                manifest.config.digest.hex()[..12].into(),
+                format!("{} ago", span(now().saturating_sub(since))),
+                size(manifest.layers.iter().map(|l| l.size).sum()),
+            ]);
+        }
+        if !quiet {
+            print!("{}", table(&rows));
+        }
+        Ok(())
+    }
+
+    /// Forgets an image. Its files go with the next [`Home::prune`].
+    pub fn remove_image(&self, name: &str) -> Result<(), Failure> {
+        let reference: Reference = name.parse()?;
+        if !self.store()?.forget(&reference)? {
+            return Err(format!("no such image: {reference}").into());
+        }
+        Ok(())
+    }
+
+    /// Deletes the containers that have ended.
+    pub fn remove_ended(&self) -> Result<(), Failure> {
+        for record in self.records()? {
+            if record.keep && !is_attended(&self.container(&record.id)) {
+                self.remove(&record, false)?;
+                println!("{}", record.title());
+            }
+        }
+        Ok(())
+    }
+}
+
+fn status(record: &Record, attended: bool, now: u64) -> String {
+    let state = &record.state;
+    let since = |time: Option<u64>| span(now.saturating_sub(time.unwrap_or(now)));
+    match state.status {
+        Status::Running if attended => {
+            let health = state
+                .health
+                .map_or(String::new(), |h| format!(" ({})", h.name()));
+            format!("up {}{health}", since(state.started))
+        }
+        Status::Created if attended => "starting".into(),
+        Status::Restarting if attended => "restarting".into(),
+        Status::Exited if attended => "stopping".into(),
+        Status::Exited if state.exit_code.is_some() => format!(
+            "exited ({}) {} ago",
+            state.exit_code.unwrap_or_default(),
+            since(state.finished)
+        ),
+        // Windows stops a container when its silobox goes, whatever it was doing.
+        _ => "cut off".into(),
+    }
+}
+
+/// Aligns the columns. Empty cells at the end take no room.
+fn table<const N: usize>(rows: &[[String; N]]) -> String {
+    let mut out = String::new();
+    for row in rows {
+        let mut line = String::new();
+        for (i, cell) in row.iter().enumerate() {
+            let width = rows.iter().map(|r| r[i].chars().count()).max().unwrap_or(0);
+            line.push_str(&format!("{cell:<width$}  "));
+        }
+        out.push_str(line.trim_end());
+        out.push('\n');
+    }
+    out
+}
+
+fn shorten(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        text.into()
+    } else {
+        text.chars().take(limit - 1).chain(['…']).collect()
+    }
+}
+
+/// A time for people, in its largest unit.
+fn span(seconds: u64) -> String {
+    let (n, unit) = match seconds {
+        0..60 => (seconds, "second"),
+        60..3600 => (seconds / 60, "minute"),
+        3600..86_400 => (seconds / 3600, "hour"),
+        _ => (seconds / 86_400, "day"),
+    };
+    format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
+}
+
+/// Bytes for people.
+pub fn size(bytes: u64) -> String {
+    let bytes = bytes as f64;
+    if bytes >= 1e9 {
+        format!("{:.1} GB", bytes / 1e9)
+    } else if bytes >= 1e6 {
+        format!("{:.0} MB", bytes / 1e6)
+    } else {
+        format!("{:.0} kB", bytes / 1e3)
+    }
+}
+
+/// Prints without failing when nobody reads.
+pub fn print_line(text: &str) {
+    let _ = writeln!(std::io::stdout(), "{text}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn columns_are_aligned() {
+        let rows = [["A", "B"], ["long", ""], ["x", "y"]].map(|r| r.map(String::from));
+        assert_eq!(table(&rows), "A     B\nlong\nx     y\n");
+    }
+
+    #[test]
+    fn amounts_are_for_people() {
+        assert_eq!(span(1), "1 second");
+        assert_eq!(span(7200), "2 hours");
+        assert_eq!(size(1_500_000_000), "1.5 GB");
+        assert_eq!(size(2_000), "2 kB");
+        assert_eq!(shorten("abcdef", 4), "abc…");
+    }
+
+    #[test]
+    fn a_container_without_its_silobox_is_not_running() {
+        let mut record = Record::default();
+        record.state.status = Status::Running;
+        record.state.started = Some(100);
+        assert_eq!(status(&record, true, 160), "up 1 minute");
+        assert_eq!(status(&record, false, 160), "cut off");
+        record.state.status = Status::Exited;
+        record.state.exit_code = Some(3);
+        record.state.finished = Some(158);
+        assert_eq!(status(&record, false, 160), "exited (3) 2 seconds ago");
+    }
+}

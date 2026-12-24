@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 use std::io::Read;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use serde::Deserialize;
 
@@ -12,6 +14,10 @@ const ACCEPT: &str = "application/vnd.oci.image.index.v1+json, \
     application/vnd.docker.distribution.manifest.v2+json";
 /// No manifest or configuration comes near this.
 const DOCUMENT_LIMIT: u64 = 8 << 20;
+/// Layers downloaded at the same time.
+const DOWNLOADS: usize = 3;
+/// How many times a download is taken up again after a cut.
+const RETRIES: u32 = 4;
 
 /// Which variant of an image to take.
 #[derive(Debug, Clone)]
@@ -88,7 +94,7 @@ impl Registry {
         image: &Reference,
         platform: &Platform,
         store: &Store,
-        mut progress: impl FnMut(&crate::Descriptor),
+        progress: impl Fn(&crate::Descriptor) + Sync,
     ) -> Result<Image, Error> {
         let (top, body) = self.manifest(image, &image.version)?;
         let body = if top.manifests.is_some() {
@@ -102,28 +108,74 @@ impl Registry {
             body
         };
         let manifest: Manifest = serde_json::from_slice(&body)?;
-        for blob in std::iter::once(&manifest.config).chain(&manifest.layers) {
-            if !store.contains(&blob.digest) {
-                if blob.digest != manifest.config.digest {
-                    progress(blob);
-                }
-                let mut response = self.get(image, &format!("blobs/{}", blob.digest), "*/*")?;
-                // One byte over the announced size is enough to make the digest fail.
-                let body = response.body_mut().as_reader().take(blob.size + 1);
-                store.add(&blob.digest, body)?;
-            }
-        }
+        self.blob(image, &manifest.config, store)?;
+        let missing: Vec<_> = manifest
+            .layers
+            .iter()
+            .filter(|l| !store.contains(&l.digest))
+            .collect();
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..missing.len().min(DOWNLOADS))
+                .map(|_| {
+                    scope.spawn(|| {
+                        while let Some(layer) = missing.get(next.fetch_add(1, Ordering::Relaxed)) {
+                            progress(layer);
+                            self.blob(image, layer, store)?;
+                        }
+                        Ok(())
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .map(|w| w.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
+                .collect::<Result<Vec<()>, Error>>()
+        })?;
         let config: crate::ImageConfig =
             serde_json::from_slice(&std::fs::read(store.path(&manifest.config.digest))?)?;
         if config.os != platform.os {
             return Err(Error::Platform(platform.os.clone()));
         }
+        let body = String::from_utf8(body)
+            .map_err(|_| Error::Protocol("a manifest that is not text".into()))?;
         store.remember(image, &body)?;
         Ok(Image { manifest, config })
     }
 
+    /// Downloads a blob if it is missing, going on after a cut.
+    fn blob(
+        &self,
+        image: &Reference,
+        blob: &crate::Descriptor,
+        store: &Store,
+    ) -> Result<(), Error> {
+        let mut attempt = 0;
+        while !store.contains(&blob.digest) {
+            let result = store.fetch(&blob.digest, |have| {
+                let range = (have > 0 && have < blob.size).then(|| format!("bytes={have}-"));
+                let path = format!("blobs/{}", blob.digest);
+                let response = self.get(image, &path, "*/*", range.as_deref())?;
+                let start = if response.status() == 206 { have } else { 0 };
+                // One byte over the announced size is enough to make the digest fail.
+                let rest = (blob.size - start) + 1;
+                Ok((start, response.into_body().into_reader().take(rest)))
+            });
+            match result {
+                Err(Error::Io(_) | Error::Http(_) | Error::Mismatch { .. })
+                    if attempt < RETRIES =>
+                {
+                    attempt += 1;
+                    std::thread::sleep(Duration::from_secs(1 << attempt));
+                }
+                other => other?,
+            }
+        }
+        Ok(())
+    }
+
     fn manifest(&self, image: &Reference, version: &str) -> Result<(Kind, Vec<u8>), Error> {
-        let mut response = self.get(image, &format!("manifests/{version}"), ACCEPT)?;
+        let mut response = self.get(image, &format!("manifests/{version}"), ACCEPT, None)?;
         let mut body = Vec::new();
         response
             .body_mut()
@@ -139,7 +191,13 @@ impl Registry {
         Ok((serde_json::from_slice(&body)?, body))
     }
 
-    fn get(&self, image: &Reference, path: &str, accept: &str) -> Result<Response, Error> {
+    fn get(
+        &self,
+        image: &Reference,
+        path: &str,
+        accept: &str,
+        range: Option<&str>,
+    ) -> Result<Response, Error> {
         let host = match image.registry.as_str() {
             "docker.io" => "registry-1.docker.io",
             other => other,
@@ -151,6 +209,9 @@ impl Registry {
 
         let request = |token: Option<&String>| {
             let mut request = ureq::get(&url).header("Accept", accept);
+            if let Some(range) = range {
+                request = request.header("Range", range);
+            }
             if let Some(token) = token {
                 request = request.header("Authorization", format!("Bearer {token}"));
             }

@@ -1,0 +1,35 @@
+# A tag such as v0.1.0 builds silobox.exe and leaves a draft release, to be published by hand.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - name: The tag and the version agree
+        shell: pwsh
+        run: |
+          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          if ("v$version" -ne $env:GITHUB_REF_NAME) { throw "tag $env:GITHUB_REF_NAME, version $version" }
+      - run: cargo test --workspace --locked
+      - run: cargo build --release --locked
+      - name: Draft release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $name = "silobox-$env:GITHUB_REF_NAME-x86_64-windows"
+          New-Item -ItemType Directory $name | Out-Null
+          Copy-Item target\release\silobox.exe, LICENSE, README.md $name
+          Compress-Archive $name "$name.zip"
+          $hash = (Get-FileHash "$name.zip").Hash.ToLower()
+          "$hash  $name.zip" | Set-Content "$name.zip.sha256"
+          gh release create $env:GITHUB_REF_NAME --draft --generate-notes "$name.zip" "$name.zip.sha256"

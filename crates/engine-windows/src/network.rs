@@ -6,6 +6,7 @@ use std::io;
 use std::net::Ipv4Addr;
 use std::ptr::null_mut;
 
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use windows_sys::Win32::Foundation::{HCN_E_ENDPOINT_NOT_FOUND, HCN_E_NETWORK_NOT_FOUND};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
@@ -15,8 +16,9 @@ use windows_sys::Win32::Networking::WinSock::AF_INET;
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::HostComputeNetwork::{
     HcnCloseEndpoint, HcnCloseNamespace, HcnCloseNetwork, HcnCreateEndpoint, HcnCreateNamespace,
-    HcnCreateNetwork, HcnDeleteEndpoint, HcnDeleteNamespace, HcnModifyNamespace, HcnOpenNamespace,
-    HcnOpenNetwork,
+    HcnCreateNetwork, HcnDeleteEndpoint, HcnDeleteNamespace, HcnDeleteNetwork, HcnModifyNamespace,
+    HcnOpenEndpoint, HcnOpenNamespace, HcnOpenNetwork, HcnQueryEndpointProperties,
+    HcnQueryNamespaceProperties,
 };
 use windows_sys::core::{GUID, PWSTR};
 
@@ -31,7 +33,8 @@ const NETWORK: GUID = GUID::from_u128(0x51_10_b0_c5_7d_2e_4f_0a_9c_61_3b_8a_d4_e
 const NOT_FOUND: i32 = 0x8007_0490_u32 as i32;
 
 /// Protocol of a published port.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Protocol {
     /// TCP.
     Tcp,
@@ -40,7 +43,7 @@ pub enum Protocol {
 }
 
 /// A port of the host that leads to one of the container.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Port {
     /// Port of the host.
     pub host: u16,
@@ -50,20 +53,59 @@ pub struct Port {
     pub protocol: Protocol,
 }
 
+impl std::fmt::Display for Port {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let protocol = match self.protocol {
+            Protocol::Tcp => "tcp",
+            Protocol::Udp => "udp",
+        };
+        write!(f, "{}:{}/{protocol}", self.host, self.container)
+    }
+}
+
+/// Copies a string of the COM allocator and frees it.
+///
+/// # Safety
+/// `text` is null, or a NUL-terminated string from the COM allocator that nobody else frees.
+unsafe fn take_com_string(text: PWSTR) -> String {
+    if text.is_null() {
+        return String::new();
+    }
+    // SAFETY: guaranteed by the caller; it is read before it is freed, once.
+    unsafe {
+        let length = (0..).take_while(|&i| *text.add(i) != 0).count();
+        let copy = String::from_utf16_lossy(std::slice::from_raw_parts(text, length));
+        CoTaskMemFree(text.cast::<c_void>());
+        copy
+    }
+}
+
+fn parse_address(endpoint: &str) -> Option<Ipv4Addr> {
+    let endpoint: serde_json::Value = serde_json::from_str(endpoint).ok()?;
+    endpoint["IpConfigurations"][0]["IpAddress"]
+        .as_str()?
+        .parse()
+        .ok()
+}
+
+/// Deletes silobox's network, if it is there. Containers must not be using it.
+pub fn delete_network() -> Result<(), Error> {
+    // SAFETY: the identifier is a constant and `record` is valid.
+    let result = call("HcnDeleteNetwork", |record| unsafe {
+        HcnDeleteNetwork(&NETWORK, record)
+    });
+    match result {
+        Ok(()) | Err((HCN_E_NETWORK_NOT_FOUND, _)) => Ok(()),
+        Err((_, error)) => Err(error),
+    }
+}
+
 /// Calls `f` with room for the error record of the network service, and reads it.
 fn call(name: &'static str, f: impl FnOnce(*mut PWSTR) -> i32) -> Result<(), (i32, Error)> {
     let mut record: PWSTR = null_mut();
     let code = f(&mut record);
-    let mut details = String::new();
-    if !record.is_null() {
-        // SAFETY: the service returns a NUL-terminated string from the COM allocator, which is
-        // read before it is freed, once.
-        unsafe {
-            let length = (0..).take_while(|&i| *record.add(i) != 0).count();
-            details = String::from_utf16_lossy(std::slice::from_raw_parts(record, length));
-            CoTaskMemFree(record.cast::<c_void>());
-        }
-    }
+    // SAFETY: the service returns a string from the COM allocator, or null.
+    let details = unsafe { take_com_string(record) };
     if code < 0 {
         let error = Error::Compute {
             call: name,
@@ -259,6 +301,29 @@ impl Connection {
         Ok(())
     }
 
+    /// Its address in the network.
+    pub fn address(&self) -> Result<Ipv4Addr, Error> {
+        let mut handle = null_mut();
+        // SAFETY: the identifier and the two pointers are valid.
+        call("HcnOpenEndpoint", |record| unsafe {
+            HcnOpenEndpoint(&self.id, &mut handle, record)
+        })
+        .map_err(|(_, e)| e)?;
+        let mut text: PWSTR = null_mut();
+        // Without the version it answers in another format.
+        let query = wide(r#"{"SchemaVersion":{"Major":2,"Minor":0}}"#);
+        // SAFETY: the endpoint is open, the query NUL-terminated and the pointers valid.
+        let asked = call("HcnQueryEndpointProperties", |record| unsafe {
+            HcnQueryEndpointProperties(handle, query.as_ptr(), &mut text, record)
+        });
+        // SAFETY: opened above, closed once.
+        unsafe { HcnCloseEndpoint(handle) };
+        // SAFETY: the service returns a string from the COM allocator, or null.
+        let text = unsafe { take_com_string(text) };
+        asked.map_err(|(_, e)| e)?;
+        parse_address(&text).ok_or_else(|| Error::Answer(format!("no address: {text}")))
+    }
+
     /// Leaves it for [`discard_connection`] to delete.
     pub fn leave(self) {
         std::mem::forget(self);
@@ -268,6 +333,34 @@ impl Connection {
     pub fn namespace(&self) -> String {
         format_guid(&self.id)
     }
+}
+
+/// Number of the network compartment of the container `id`: the interfaces, addresses and
+/// routes that its programs see.
+pub(crate) fn compartment(id: u128) -> Result<u32, Error> {
+    let id = GUID::from_u128(id);
+    let mut handle = null_mut();
+    // SAFETY: the identifier and the two pointers are valid.
+    call("HcnOpenNamespace", |record| unsafe {
+        HcnOpenNamespace(&id, &mut handle, record)
+    })
+    .map_err(|(_, e)| e)?;
+    let namespace = Namespace(handle);
+    let mut text: PWSTR = null_mut();
+    let query = wide(r#"{"SchemaVersion":{"Major":2,"Minor":0}}"#);
+    // SAFETY: the namespace is open, the query NUL-terminated and the pointers valid.
+    let asked = call("HcnQueryNamespaceProperties", |record| unsafe {
+        HcnQueryNamespaceProperties(namespace.0, query.as_ptr(), &mut text, record)
+    });
+    // SAFETY: the service returns a string from the COM allocator, or null.
+    let text = unsafe { take_com_string(text) };
+    asked.map_err(|(_, e)| e)?;
+    serde_json::from_str::<serde_json::Value>(&text)
+        .ok()
+        .and_then(|answer| answer["NamespaceId"].as_u64()?.try_into().ok())
+        // The first one is that of the computer.
+        .filter(|&number| number > 1)
+        .ok_or_else(|| Error::Answer(format!("no compartment: {text}")))
 }
 
 struct Namespace(*mut c_void);
@@ -376,6 +469,13 @@ mod tests {
     fn the_host_has_routes() {
         let routes = routes().unwrap();
         assert!(routes.contains(&subnet(127, 0, 0, 8)));
+    }
+
+    #[test]
+    fn the_address_is_read() {
+        let text = r#"{"IpConfigurations":[{"IpAddress":"172.31.240.7","PrefixLength":20}]}"#;
+        assert_eq!(parse_address(text), Some(Ipv4Addr::new(172, 31, 240, 7)));
+        assert_eq!(parse_address("{}"), None);
     }
 
     #[test]
