@@ -1,6 +1,6 @@
 //! What Linux is asked for and the standard library does not have.
 
-use std::ffi::{CStr, CString, OsStr, c_int, c_ulong};
+use std::ffi::{CStr, CString, OsStr, c_int, c_long, c_ulong};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
@@ -329,9 +329,33 @@ pub fn reset_signals() {
     }
 }
 
-/// A copy of this program that nobody can change, whatever happens in the container that a process
+/// Whether this processor runs programs of 32 bits itself. Nearly all those of ARM since 2023 do
+/// not.
+pub fn runs_narrow() -> bool {
+    const ASK: c_long = 0xffff_ffff;
+    let old = personality(ASK);
+    let can = be_narrow().is_ok();
+    if can && let Ok(old) = old {
+        let _ = personality(old as c_long);
+    }
+    can
+}
+
+/// The kind of processor and system that this process sees, and before.
+fn personality(what: c_long) -> Result<i64> {
+    // SAFETY: takes a number.
+    check(unsafe { libc::syscall(libc::SYS_personality, what) })
+}
+
+/// Makes this process, and those that it starts, see a processor of 32 bits.
+pub fn be_narrow() -> Result {
+    const NARROW: c_long = 8;
+    personality(NARROW).map(drop)
+}
+
+/// A copy of a program that nobody can change, whatever happens in the container that a process
 /// that runs it goes in.
-pub fn own_program() -> Result<OwnedFd> {
+pub fn sealed(path: &std::path::Path) -> Result<OwnedFd> {
     /// `MFD_CLOEXEC | MFD_ALLOW_SEALING`, and that it is to be run, which the oldest ones do not
     /// know.
     const HOW: u32 = 0x1 | 0x2;
@@ -342,7 +366,7 @@ pub fn own_program() -> Result<OwnedFd> {
     };
     let copy = make(HOW | RUNS).or_else(|_| make(HOW))?;
     let mut to = std::fs::File::from(copy);
-    let mut from = std::fs::File::open("/proc/self/exe")?;
+    let mut from = std::fs::File::open(path)?;
     io::copy(&mut from, &mut to)?;
     let seals = libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE;
     // SAFETY: takes numbers.

@@ -163,6 +163,20 @@ pub fn checks(host: &Host) -> Vec<Check> {
             detail,
         });
     };
+    let is_beside = |names: [&str; 2]| {
+        names
+            .iter()
+            .any(|n| host.program.with_file_name(n).is_file())
+    };
+    if cfg!(target_arch = "aarch64") {
+        if is_beside(["silobox-arm", "libsilobox-arm.so"]) {
+            add("silobox-arm", Verdict::Ok, "beside silobox".into());
+        } else {
+            let why =
+                "missing: without it, images for linux/arm/v7 need a processor that runs them";
+            add("silobox-arm", Verdict::Warn, why.into());
+        }
+    }
     if host.plain {
         if host.version() >= (4, 19) {
             add("linux", Verdict::Ok, host.kernel.clone());
@@ -170,9 +184,7 @@ pub fn checks(host: &Host) -> Vec<Check> {
             let why = format!("{}: not tried before 4.19", host.kernel);
             add("linux", Verdict::Warn, why);
         }
-        let names = ["silobox-guest", "libsilobox-guest.so"];
-        let is_there = names.map(|n| host.program.with_file_name(n).is_file());
-        if is_there.contains(&true) {
+        if is_beside(["silobox-guest", "libsilobox-guest.so"]) {
             add("silobox-guest", Verdict::Ok, "beside silobox".into());
         } else {
             let why = "missing: it has to be beside silobox".into();
@@ -285,7 +297,9 @@ mod tests {
 
     #[test]
     fn what_is_missing_is_told() {
-        assert!(checks(&ready()).iter().all(|c| c.verdict == Verdict::Ok));
+        // That one is really looked for, and nobody needs it but in ARM.
+        let is_good = |c: &Check| c.verdict == Verdict::Ok || c.name == "silobox-arm";
+        assert!(checks(&ready()).iter().all(is_good));
         for wrong in [
             Host {
                 kernel: "5.4.0".into(),
