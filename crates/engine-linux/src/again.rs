@@ -18,11 +18,11 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use silobox_common::{Piece, Writer, list};
 
-use crate::codes::{self, Codes, Spot};
+use crate::codes::{self, Codes, FOR_NARROW, Spot};
 use crate::jail::{self, Cell};
 use crate::memory::PAGE;
 use crate::wire::{self, Raw, Section};
-use crate::{WORKER, elf, limits, pack, rewrite, shared};
+use crate::{WORKER, elf, limits, memory, pack, rewrite, shared};
 
 /// What the process gets as its first argument.
 pub const NAME: &str = "codes";
@@ -87,6 +87,9 @@ pub fn make(layer: &Path, mut places: Vec<Spot>, to: &File) -> Result<(), String
 pub fn run(from: usize) -> Result<(), String> {
     jail::lock_programs()?;
     let work: Work = wire::receive_all(&mut wire::take(from)).map_err(|e| e.to_string())?;
+    if work.mark.contains(FOR_NARROW) {
+        memory::be_for_narrow();
+    }
     if work.mark != Codes::mark() {
         return Err("two processes have not started in the same way".into());
     }
@@ -132,7 +135,8 @@ fn write(all: &[u8], places: &[Spot], to: File) -> Done<()> {
         let functions = || codes::after(&elf::functions(file), offset);
         codes::set_traps(&[]);
         let mut detours = (place.base, Vec::new());
-        if let Some(plan) = rewrite::plan(&code, place.base, parts, functions) {
+        let is_narrow = elf::is_narrow(file);
+        if let Some(plan) = rewrite::plan(&code, place.base, is_narrow, parts, functions) {
             if plan.room() != 0 {
                 detours.0 = place.base.wrapping_add(place.distance);
             }

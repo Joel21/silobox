@@ -72,7 +72,7 @@ const NUMBER: usize = 8;
 
 impl Registers {
     /// The ones for a program to start.
-    pub fn at(entry: u64, stack: u64) -> Self {
+    pub fn at(entry: u64, stack: u64, _is_narrow: bool) -> Self {
         Self {
             place: entry,
             stack,
@@ -169,6 +169,11 @@ impl Block {
         self.way = LEAVE;
     }
 
+    /// Changes the registers for those of another program.
+    pub fn start(&mut self, registers: Registers) {
+        self.registers = registers;
+    }
+
     /// Whether the registers are not to be touched: the program has ended, or goes on elsewhere.
     pub fn is_set(&self) -> bool {
         self.way != BACK
@@ -186,6 +191,18 @@ impl Block {
     /// Undoes [`Block::restore`], but for the registers.
     pub fn go_back(&mut self) {
         self.way = BACK;
+    }
+
+    /// To see the signals when all the vector registers can be kept, which here is always.
+    #[expect(clippy::unused_self, reason = "as in Windows")]
+    pub fn look_later(&self, _call: Option<u64>) -> bool {
+        false
+    }
+
+    /// Nor does a call that is made again after a handler need anything else.
+    #[expect(clippy::unused_self, reason = "as in Windows")]
+    pub fn make_again(&self) -> bool {
+        false
     }
 
     /// Everything as it is at a system call.
@@ -1011,4 +1028,9 @@ unsafe extern "C" fn deal(block: *mut Block) {
     } else {
         processes::after_end(block);
     }
+}
+
+/// Whether code of 32 bits gets to what the system knows of this thread. There is none.
+pub fn are_low() -> bool {
+    false
 }

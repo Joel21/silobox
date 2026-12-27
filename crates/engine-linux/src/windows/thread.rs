@@ -14,6 +14,7 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, DuplicateHandle, EXCEPTION_ACCESS_VIOLATION, EXCEPTION_BREAKPOINT,
     EXCEPTION_DATATYPE_MISALIGNMENT, EXCEPTION_ILLEGAL_INSTRUCTION, EXCEPTION_INT_DIVIDE_BY_ZERO,
     EXCEPTION_INT_OVERFLOW, EXCEPTION_PRIV_INSTRUCTION, EXCEPTION_SINGLE_STEP, HANDLE,
+    STATUS_WX86_BREAKPOINT, STATUS_WX86_SINGLE_STEP,
 };
 use windows_sys::Win32::System::Diagnostics::Debug::{
     AddVectoredExceptionHandler, CONTEXT, CONTEXT_CONTROL_AMD64, CONTEXT_XSTATE_AMD64,
@@ -27,7 +28,7 @@ use windows_sys::Win32::System::Threading::{
     THREAD_SUSPEND_RESUME, TlsAlloc, TlsFree, TlsGetValue, TlsSetValue,
 };
 
-use crate::frame::{DATA, NARROW_CODE, PC, SP, State, WIDE_CODE};
+use crate::frame::{DATA, NARROW_CODE, PC, SP, State, WIDE_CODE, WINDOWS_DATA};
 use crate::signals::Info;
 use crate::{calls, memory, processes, rewrite, shared};
 
@@ -41,18 +42,26 @@ pub struct Block {
     low_vectors: [[u8; 16]; 6],
     /// Where system calls go. Close to the start of the registers, as detours use it.
     enter: unsafe extern "C" fn(),
+    /// The same for programs of 32 bits.
+    enter_narrow: unsafe extern "C" fn(),
     /// The registers of the program: at a system call, where it was.
     pub registers: Registers,
     /// The stack of Windows, to go on from.
     host_stack: u64,
-    /// Address of what belongs to the thread, as the program set it.
+    /// What `fs` has: the address of what belongs to the thread, as the program set it, but for the
+    /// next one.
     pointer: u64,
+    /// That address, in [containers](memory::is_for_narrow) of 32 bits whose program has something
+    /// else in `fs`, as Wine.
+    apart: Option<u64>,
     /// How to go on after a system call: one of the constants below.
     way: u64,
     /// What [`Registers`] do not have, for when everything has to be as it was.
     r11: u64,
     /// What `iretq` takes: the address, the flags and the stack, with the segments between them.
     exact: [u64; 5],
+    /// The same for the jump that goes back to a program of 32 bits: the address and the segment.
+    far: [u32; 2],
     /// The addresses that `set_thread_area` gave to the segments of this thread, for `fs` in code
     /// of 32 bits.
     segments: [u64; SEGMENTS.end - SEGMENTS.start],
@@ -62,6 +71,8 @@ pub struct Block {
     wrong: [u64; 4],
     /// What an exception found, for [`after_exception`].
     found: Option<(State, Option<Info>)>,
+    /// For [`see_signals`], the number of the call that a signal interrupted.
+    interrupted: Option<u64>,
 }
 
 /// The places of the table of the processor that Linux has for the segments of each thread.
@@ -78,6 +89,12 @@ const LEAVE: u64 = 1;
 const EXACT: u64 = 2;
 /// The same, also with the vector registers.
 const EXACT_WITH_VECTORS: u64 = 3;
+/// Go back, as after any system call, to a program of 32 bits.
+const BACK_NARROW: u64 = 4;
+/// See the signals, now that all the vector registers are as the program left them.
+const SIGNALS: u64 = 5;
+/// Make the call in the registers, with the vector registers as told.
+const AGAIN: u64 = 6;
 
 /// The registers of the program.
 #[repr(C)]
@@ -99,21 +116,31 @@ pub struct Registers {
     pub r13: u64,
     pub r14: u64,
     pub r15: u64,
+    /// Whether the program is of 32 bits. Then `r8` has where it was, as `rcx` is its own.
+    pub is_narrow: bool,
+    /// Where the calls of a thread of 32 bits write what is of 64. 0 before the first one.
+    pub desk: u64,
 }
 
 impl Registers {
     /// The ones for a program to start.
-    pub fn at(entry: u64, stack: u64) -> Self {
-        Self {
-            rcx: entry,
+    pub fn at(entry: u64, stack: u64, is_narrow: bool) -> Self {
+        let mut new = Self {
             rsp: stack,
+            is_narrow,
             ..Self::default()
-        }
+        };
+        new.set_place(entry);
+        new
     }
 
     /// The number of the system call, and what the program gives it.
     pub fn call(&self) -> (u64, [u64; 6]) {
-        let given = [self.rdi, self.rsi, self.rdx, self.r10, self.r8, self.r9];
+        let given = if self.is_narrow {
+            [self.rbx, self.rcx, self.rdx, self.rsi, self.rdi, self.rbp]
+        } else {
+            [self.rdi, self.rsi, self.rdx, self.r10, self.r8, self.r9]
+        };
         (self.rax, given)
     }
 
@@ -134,12 +161,16 @@ impl Registers {
 
     /// Where the program goes on.
     pub fn place(&self) -> u64 {
-        self.rcx
+        if self.is_narrow { self.r8 } else { self.rcx }
     }
 
     /// Changes where the program goes on.
     pub fn set_place(&mut self, place: u64) {
-        self.rcx = place;
+        if self.is_narrow {
+            self.r8 = place;
+        } else {
+            self.rcx = place;
+        }
     }
 
     /// The stack of the program.
@@ -157,6 +188,8 @@ impl Registers {
         Self {
             rax: 0,
             rsp: if stack == 0 { self.rsp } else { stack },
+            // Each thread has its own.
+            desk: 0,
             ..self.clone()
         }
     }
@@ -165,7 +198,11 @@ impl Registers {
 impl Block {
     /// The registers of a child, with this stack if it is not 0.
     pub fn for_child(&self, stack: u64) -> Registers {
-        self.registers.of_child(stack)
+        // It has a copy of everything, also of that.
+        Registers {
+            desk: self.registers.desk,
+            ..self.registers.of_child(stack)
+        }
     }
 
     /// Ends the program when the current system call is over.
@@ -175,7 +212,14 @@ impl Block {
 
     /// Whether the registers are not to be touched: the program has ended, or goes on elsewhere.
     pub fn is_set(&self) -> bool {
-        self.way != BACK
+        !matches!(self.way, BACK | BACK_NARROW)
+    }
+
+    /// Changes the registers for those of another program.
+    pub fn start(&mut self, registers: Registers) {
+        self.registers = registers;
+        self.segments = [0; _];
+        self.go_back();
     }
 
     /// Goes on, after this call, with everything as told.
@@ -197,6 +241,7 @@ impl Block {
             rax: w[13],
             rcx: w[14],
             rsp: w[15],
+            ..self.registers
         };
         let code = if state.is_narrow {
             NARROW_CODE
@@ -217,12 +262,44 @@ impl Block {
 
     /// Undoes [`Block::restore`], but for the registers.
     pub fn go_back(&mut self) {
-        self.way = BACK;
+        self.way = match self.registers.is_narrow {
+            true => BACK_NARROW,
+            false => BACK,
+        };
+    }
+
+    /// To see the signals that there are when nothing of this language runs. Until then the handler
+    /// would not have where to keep the vector registers of the program, as only some of them were
+    /// saved. `call` is the number of the call that they interrupted. Returns whether it will be so.
+    pub fn look_later(&mut self, call: Option<u64>) -> bool {
+        self.interrupted = call;
+        self.way = SIGNALS;
+        true
+    }
+
+    /// To make a call again after a handler, that found other vector registers. Returns whether it
+    /// will be so.
+    pub fn make_again(&mut self) -> bool {
+        let is_known = self.way == EXACT_WITH_VECTORS;
+        if is_known {
+            self.way = AGAIN;
+        }
+        is_known
     }
 
     /// Everything as it is at a system call.
     pub fn state(&self) -> State {
         let r = &self.registers;
+        if r.is_narrow {
+            let mut words = [0; 18];
+            words[8..16].copy_from_slice(&[r.rdi, r.rsi, r.rbp, r.rbx, r.rdx, r.rax, r.rcx, r.rsp]);
+            (words[PC], words[17]) = (r.r8, 0x202);
+            return State {
+                words,
+                vectors: Vec::new(),
+                is_narrow: true,
+            };
+        }
         State {
             words: [
                 r.r8, r.r9, r.r10, 0x202, r.r12, r.r13, r.r14, r.r15, r.rdi, r.rsi, r.rbp, r.rbx,
@@ -233,16 +310,42 @@ impl Block {
         }
     }
 
+    /// Notes where a segment starts, which may be `u32::MAX` for any that is free. Returns which one
+    /// it is.
+    pub fn set_segment(&mut self, which: u32, start: u32) -> Option<u32> {
+        // The one that `fs` really has, as a program sees if it looks.
+        if memory::is_for_narrow() && [DATA, WINDOWS_DATA].contains(&((which << 3 | 3) as u16)) {
+            self.set_apart(start.into());
+            return Some(which);
+        }
+        let place = match which {
+            u32::MAX => self.segments.iter().position(|&s| s == 0)?,
+            which => (which as usize).checked_sub(SEGMENTS.start)?,
+        };
+        *self.segments.get_mut(place)? = start.into();
+        Some((place + SEGMENTS.start) as u32)
+    }
+
     /// Sets the address of what belongs to the thread. It takes effect on going back.
     pub fn set_pointer(&mut self, address: u64) {
-        self.pointer = address;
+        match &mut self.apart {
+            // Zero is for a new program, that has nothing yet.
+            Some(apart) if address != 0 => *apart = address,
+            _ => (self.pointer, self.apart) = (address, None),
+        }
         // SAFETY: the slot is ours.
         unsafe { TlsSetValue(slots().pointer, address as *const _) };
     }
 
     /// The address that [`Block::set_pointer`] set.
     pub fn pointer(&self) -> u64 {
-        self.pointer
+        self.apart.unwrap_or(self.pointer)
+    }
+
+    /// Sets what `fs` has, when that is not the same.
+    fn set_apart(&mut self, address: u64) {
+        self.apart = Some(self.pointer());
+        self.pointer = address;
     }
 }
 
@@ -263,6 +366,17 @@ fn slots() -> &'static Slots {
         // Nothing here runs before `prepare`.
         None => std::process::abort(),
     }
+}
+
+/// Whether what Windows knows of this thread is where code of 32 bits gets to: then that code has
+/// the slots too.
+pub fn are_low() -> bool {
+    /// `Self` in `NT_TIB`.
+    const OWN: usize = 0x30;
+    let own: u64;
+    // SAFETY: Windows documents it.
+    unsafe { asm!("mov {}, gs:[{}]", out(reg) own, const OWN) };
+    u32::try_from(own).is_ok()
 }
 
 /// Where a slot is from the start of the segment `gs`. Windows documents 64 there.
@@ -458,6 +572,159 @@ pub fn write_call(out: &mut Vec<u8>) {
     out.extend((ENTER as u32).to_le_bytes());
 }
 
+/// In the [door](door): where there is code of 64 bits, the address of the start for the code that
+/// has been changed, and where handlers of signals that do not say otherwise go back to.
+const WIDE_DOOR: usize = 0x10;
+pub const DOOR_PLACE: usize = 0x30;
+const RETURN_DOOR: usize = 0x40;
+const LONG_RETURN_DOOR: usize = 0x50;
+
+/// Where a handler of a program of 32 bits goes when it returns, by whether it wanted to know more.
+pub fn return_door(is_long: bool) -> u64 {
+    let place = if is_long {
+        LONG_RETURN_DOOR
+    } else {
+        RETURN_DOOR
+    };
+    memory::DOOR + place as u64
+}
+
+/// What calls a function of the address in the door, in code of 32 bits.
+pub fn call_door() -> [u8; 6] {
+    let place = door_place().to_le_bytes();
+    [0xff, 0x15, place[0], place[1], place[2], place[3]]
+}
+
+/// Where the address of the door is.
+pub fn door_place() -> u32 {
+    memory::DOOR as u32 + DOOR_PLACE as u32
+}
+
+/// What programs of 32 bits call for their system calls. It goes to code of 64 bits, and from there
+/// to [`enter_narrow`].
+pub fn door() -> Vec<u8> {
+    const ENTER: usize = offset_of!(Block, enter_narrow);
+    let start = memory::DOOR as u32;
+    // jmp WIDE_CODE:WIDE_DOOR
+    let mut out = vec![0xea];
+    out.extend((start + WIDE_DOOR as u32).to_le_bytes());
+    out.extend(WIDE_CODE.to_le_bytes());
+    out.resize(WIDE_DOOR, 0xcc);
+    // mov r11, gs:[SLOT]; jmp [r11 + ENTER]
+    out.extend([0x65, 0x4c, 0x8b, 0x1c, 0x25]);
+    out.extend(SLOTS.get().map_or(0, |s| place(s.block)).to_le_bytes());
+    out.extend([0x41, 0xff, 0xa3]);
+    out.extend((ENTER as u32).to_le_bytes());
+    out.resize(DOOR_PLACE, 0xcc);
+    out.extend(start.to_le_bytes());
+    out.resize(RETURN_DOOR, 0xcc);
+    // pop eax; mov eax, RETURN; and the call. The other one takes nothing from the stack.
+    out.extend([0x58, 0xb8]);
+    out.extend((crate::narrow::RETURN as u32).to_le_bytes());
+    out.extend(call_door());
+    out.resize(LONG_RETURN_DOOR, 0xcc);
+    out.push(0xb8);
+    out.extend((crate::narrow::LONG_RETURN as u32).to_le_bytes());
+    out.extend(call_door());
+    out
+}
+
+/// Where system calls of programs of 32 bits arrive, as if the door had been a function: `r11` is
+/// the block.
+#[unsafe(naked)]
+unsafe extern "C" fn enter_narrow() {
+    naked_asm!(
+        // The half that such a program cannot see may have anything.
+        "mov esp, esp",
+        "mov r10d, [rsp]",
+        "add esp, 4",
+        "jmp {here}",
+        here = sym enter_narrow_here,
+    )
+}
+
+/// The same, with `r10` as where to go back to.
+#[unsafe(naked)]
+unsafe extern "C" fn enter_narrow_here() {
+    naked_asm!(
+        "mov eax, eax",
+        "mov ebx, ebx",
+        "mov ecx, ecx",
+        "mov edx, edx",
+        "mov esi, esi",
+        "mov edi, edi",
+        "mov ebp, ebp",
+        "mov [r11 + {rax}], rax",
+        "mov [r11 + {rbx}], rbx",
+        "mov [r11 + {rcx}], rcx",
+        "mov [r11 + {rdx}], rdx",
+        "mov [r11 + {rsi}], rsi",
+        "mov [r11 + {rdi}], rdi",
+        "mov [r11 + {rbp}], rbp",
+        "mov [r11 + {rsp}], rsp",
+        "mov [r11 + {r8}], r10",
+        "jmp {common}",
+        rax = const REGISTERS + offset_of!(Registers, rax),
+        rbx = const REGISTERS + offset_of!(Registers, rbx),
+        rcx = const REGISTERS + offset_of!(Registers, rcx),
+        rdx = const REGISTERS + offset_of!(Registers, rdx),
+        rsi = const REGISTERS + offset_of!(Registers, rsi),
+        rdi = const REGISTERS + offset_of!(Registers, rdi),
+        rbp = const REGISTERS + offset_of!(Registers, rbp),
+        rsp = const REGISTERS + offset_of!(Registers, rsp),
+        r8 = const REGISTERS + offset_of!(Registers, r8),
+        common = sym enter_common,
+    )
+}
+
+/// The opposite of [`enter_narrow_here`].
+///
+/// The segment that Windows gives to `fs` ends after some kilobytes, and these programs have things
+/// before where it starts, which is the other end of 4 GB. So they have the one of the rest of the
+/// memory, with its start changed. Windows puts back its own now and then.
+#[unsafe(naked)]
+unsafe extern "C" fn back_narrow() {
+    naked_asm!(
+        "mov eax, fs",
+        "cmp eax, {data}",
+        "je 2f",
+        "mov eax, {data}",
+        "mov fs, eax",
+        "mov rax, [r11 + {pointer}]",
+        "wrfsbase rax",
+        "2:",
+        // After a system call of Windows, processors of AMD may have a stack that is only good for
+        // code of 64 bits, though its number is right.
+        "mov eax, {data}",
+        "mov ss, eax",
+        "mov eax, [r11 + {r8}]",
+        "mov [r11 + {far}], eax",
+        "mov eax, [r11 + {rax}]",
+        "mov ebx, [r11 + {rbx}]",
+        "mov ecx, [r11 + {rcx}]",
+        "mov edx, [r11 + {rdx}]",
+        "mov esi, [r11 + {rsi}]",
+        "mov edi, [r11 + {rdi}]",
+        "mov ebp, [r11 + {rbp}]",
+        "mov esp, [r11 + {rsp}]",
+        // jmp far [r11 + FAR]
+        ".byte 0x41, 0xff, 0xab",
+        ".long {far}",
+        data = const DATA,
+        pointer = const offset_of!(Block, pointer),
+        far = const offset_of!(Block, far),
+        rax = const REGISTERS + offset_of!(Registers, rax),
+        rbx = const REGISTERS + offset_of!(Registers, rbx),
+        rcx = const REGISTERS + offset_of!(Registers, rcx),
+        rdx = const REGISTERS + offset_of!(Registers, rdx),
+        rsi = const REGISTERS + offset_of!(Registers, rsi),
+        rdi = const REGISTERS + offset_of!(Registers, rdi),
+        rbp = const REGISTERS + offset_of!(Registers, rbp),
+        rsp = const REGISTERS + offset_of!(Registers, rsp),
+        r8 = const REGISTERS + offset_of!(Registers, r8),
+    )
+}
+
 /// Makes a system call from a function of here that a program has called, in its stack.
 ///
 /// # Safety
@@ -558,6 +825,30 @@ unsafe extern "C" fn enter() {
         "mov [r11 + {r13}], r13",
         "mov [r11 + {r14}], r14",
         "mov [r11 + {r15}], r15",
+        "jmp {common}",
+        rax = const REGISTERS + offset_of!(Registers, rax),
+        rbx = const REGISTERS + offset_of!(Registers, rbx),
+        rcx = const REGISTERS + offset_of!(Registers, rcx),
+        rdx = const REGISTERS + offset_of!(Registers, rdx),
+        rsi = const REGISTERS + offset_of!(Registers, rsi),
+        rdi = const REGISTERS + offset_of!(Registers, rdi),
+        rbp = const REGISTERS + offset_of!(Registers, rbp),
+        rsp = const REGISTERS + offset_of!(Registers, rsp),
+        r8 = const REGISTERS + offset_of!(Registers, r8),
+        r9 = const REGISTERS + offset_of!(Registers, r9),
+        r10 = const REGISTERS + offset_of!(Registers, r10),
+        r12 = const REGISTERS + offset_of!(Registers, r12),
+        r13 = const REGISTERS + offset_of!(Registers, r13),
+        r14 = const REGISTERS + offset_of!(Registers, r14),
+        r15 = const REGISTERS + offset_of!(Registers, r15),
+        common = sym enter_common,
+    )
+}
+
+/// What follows, when the registers are already in the block. `eax` still has the number.
+#[unsafe(naked)]
+unsafe extern "C" fn enter_common() {
+    naked_asm!(
         "mov rsp, [r11 + {host}]",
         "mov rbx, r11",
         // The functions of libraries for graphics are called as any function, so nobody expects
@@ -682,21 +973,6 @@ unsafe extern "C" fn enter() {
         "cmp qword ptr [r11 + {way}], {normal}",
         "je {back}",
         "jmp {other}",
-        rax = const REGISTERS + offset_of!(Registers, rax),
-        rbx = const REGISTERS + offset_of!(Registers, rbx),
-        rcx = const REGISTERS + offset_of!(Registers, rcx),
-        rdx = const REGISTERS + offset_of!(Registers, rdx),
-        rsi = const REGISTERS + offset_of!(Registers, rsi),
-        rdi = const REGISTERS + offset_of!(Registers, rdi),
-        rbp = const REGISTERS + offset_of!(Registers, rbp),
-        rsp = const REGISTERS + offset_of!(Registers, rsp),
-        r8 = const REGISTERS + offset_of!(Registers, r8),
-        r9 = const REGISTERS + offset_of!(Registers, r9),
-        r10 = const REGISTERS + offset_of!(Registers, r10),
-        r12 = const REGISTERS + offset_of!(Registers, r12),
-        r13 = const REGISTERS + offset_of!(Registers, r13),
-        r14 = const REGISTERS + offset_of!(Registers, r14),
-        r15 = const REGISTERS + offset_of!(Registers, r15),
         host = const offset_of!(Block, host_stack),
         low = const offset_of!(Block, low_vectors),
         vectors = const offset_of!(Block, vectors),
@@ -755,15 +1031,39 @@ unsafe extern "C" fn back() {
 #[unsafe(naked)]
 unsafe extern "C" fn other_way() {
     naked_asm!(
+        "cmp qword ptr [r11 + {way}], {narrow}",
+        "je {back_narrow}",
         "cmp qword ptr [r11 + {way}], {end}",
         "je {leave}",
+        "cmp qword ptr [r11 + {way}], {signals}",
+        "je {before_signals}",
+        "cmp qword ptr [r11 + {way}], {again}",
+        "jne 4f",
+        "mov eax, 0xe7",
+        "xor edx, edx",
+        "xrstor64 [r11 + {vectors}]",
+        "movzx eax, byte ptr [r11 + {is_narrow}]",
+        "shl eax, 2",
+        "mov [r11 + {way}], rax",
+        "mov eax, [r11 + {rax}]",
+        "jmp {common}",
+        "4:",
         "cmp qword ptr [r11 + {way}], {vectors_too}",
         "jne 2f",
         "mov eax, 0xe7",
         "xor edx, edx",
         "xrstor64 [r11 + {vectors}]",
         "2:",
-        "mov qword ptr [r11 + {way}], {normal}",
+        // What is after `BACK`, or after `BACK_NARROW`.
+        "movzx eax, byte ptr [r11 + {is_narrow}]",
+        "shl eax, 2",
+        "mov [r11 + {way}], rax",
+        "jz 3f",
+        "mov eax, {data}",
+        "mov fs, eax",
+        "mov rax, [r11 + {pointer}]",
+        "wrfsbase rax",
+        "3:",
         "mov rax, [r11 + {rax}]",
         "mov rbx, [r11 + {rbx}]",
         "mov rcx, [r11 + {rcx}]",
@@ -784,7 +1084,15 @@ unsafe extern "C" fn other_way() {
         "iretq",
         way = const offset_of!(Block, way),
         end = const LEAVE,
-        normal = const BACK,
+        signals = const SIGNALS,
+        before_signals = sym before_signals,
+        again = const AGAIN,
+        common = sym enter_common,
+        data = const DATA,
+        pointer = const offset_of!(Block, pointer),
+        narrow = const BACK_NARROW,
+        back_narrow = sym back_narrow,
+        is_narrow = const REGISTERS + offset_of!(Registers, is_narrow),
         vectors_too = const EXACT_WITH_VECTORS,
         vectors = const offset_of!(Block, vectors),
         r11 = const offset_of!(Block, r11),
@@ -805,6 +1113,50 @@ unsafe extern "C" fn other_way() {
         r14 = const REGISTERS + offset_of!(Registers, r14),
         r15 = const REGISTERS + offset_of!(Registers, r15),
     )
+}
+
+/// Keeps all the vector registers, sees the signals, and goes on as that says. `r11` is the block.
+#[unsafe(naked)]
+unsafe extern "C" fn before_signals() {
+    naked_asm!(
+        "mov rbx, r11",
+        // What tells which ones there are.
+        "xor eax, eax",
+        "mov [rbx + {vectors} + 512], rax",
+        "mov [rbx + {vectors} + 520], rax",
+        "mov [rbx + {vectors} + 528], rax",
+        "mov [rbx + {vectors} + 536], rax",
+        "mov [rbx + {vectors} + 544], rax",
+        "mov [rbx + {vectors} + 552], rax",
+        "mov [rbx + {vectors} + 560], rax",
+        "mov [rbx + {vectors} + 568], rax",
+        "mov eax, 0xe7",
+        "xor edx, edx",
+        "xsave64 [rbx + {vectors}]",
+        "mov rcx, rbx",
+        "call {see}",
+        "mov r11, rbx",
+        "jmp {other}",
+        vectors = const offset_of!(Block, vectors),
+        see = sym see_signals,
+        other = sym other_way,
+    )
+}
+
+/// Sees the signals at the end of a call, for [`before_signals`].
+unsafe extern "C" fn see_signals(block: *mut Block) {
+    // SAFETY: the block of this thread, that nobody else uses now.
+    let block = unsafe { &mut *block };
+    let mut state = block.state();
+    let there = u64::from_le_bytes(std::array::from_fn(|i| block.vectors[512 + i])) | 3;
+    let used = parts().filter(|&(i, ..)| there & 1 << i != 0);
+    let size = used.fold(576, |all, (_, place, size)| all.max(place + size));
+    state.vectors = block.vectors[..size].to_vec();
+    mark(&mut state.vectors, there);
+    let call = block.interrupted.take();
+    if processes::deal_with_signals(block, state, call) {
+        block.way = AGAIN;
+    }
 }
 
 /// Where the supervisor sends a thread that was calculating, for it to see its signals.
@@ -842,10 +1194,15 @@ unsafe extern "win64" fn start(block: *mut Block) {
         "movaps [rsp + 176], xmm15",
         "mov [rcx + {host}], rsp",
         "mov r11, rcx",
-        "jmp {back}",
+        "cmp qword ptr [r11 + {way}], {normal}",
+        "je {back}",
+        "jmp {other}",
         frame = const FRAME,
         host = const offset_of!(Block, host_stack),
+        way = const offset_of!(Block, way),
+        normal = const BACK,
         back = sym back,
+        other = sym other_way,
     )
 }
 
@@ -883,17 +1240,26 @@ pub fn run(registers: Registers, pointer: u64) -> Result<(), String> {
         vectors: [0; _],
         low_vectors: [[0; 16]; 6],
         enter,
+        enter_narrow,
         registers,
         host_stack: 0,
         pointer: 0,
+        apart: None,
         way: BACK,
         r11: 0,
         exact: [0; 5],
+        far: [0, NARROW_CODE.into()],
         segments: [0; _],
         stopped: [0; 2],
         wrong: [0; 4],
         found: None,
+        interrupted: None,
     });
+    block.go_back();
+    if block.registers.is_narrow {
+        // The one that all of them use, which was given before, or with the thread.
+        block.segments[0] = pointer;
+    }
     block.set_pointer(pointer);
     let canary = crate::shared::kernel(|k| k.canary);
     let place = &raw mut *block;
@@ -902,6 +1268,9 @@ pub fn run(registers: Registers, pointer: u64) -> Result<(), String> {
         TlsSetValue(slots().canary, canary as *const _);
         if TlsSetValue(slots().block, place.cast()) == 0 {
             return Err("the state of the thread could not be set".into());
+        }
+        if memory::is_for_narrow() && !are_low() {
+            return Err("there are too many threads for programs of 32 bits".into());
         }
         if processes::begin(place as u64, block.registers.rsp) {
             asm!("wrfsbase {}", in(reg) pointer);
@@ -1024,8 +1393,15 @@ pub unsafe fn rescue(
         if GetThreadContext(thread, &mut context.0) == 0 {
             return false;
         }
+        let stop_place = stop as *const () as u64;
+        if context.0.Rip == stop_place && record.ExceptionAddress as u64 != stop_place {
+            // The supervisor has [stopped](interrupt) it since then. When it goes on it will do the
+            // same again, and have the same exception.
+            return true;
+        }
         let stack = context.0.Rsp;
-        if memory::is_writable(process, stack.saturating_sub(NEEDED)..stack) {
+        let is_narrow = context.0.SegCs == NARROW_CODE;
+        if !is_narrow && memory::is_writable(process, stack.saturating_sub(NEEDED)..stack) {
             return false;
         }
         // As in [`exception`]: not if it is a mistake of this engine.
@@ -1040,11 +1416,16 @@ pub unsafe fn rescue(
         let Some(host) = read(block + offset_of!(Block, host_stack) as u64) else {
             return false;
         };
+        let code = same_code(record);
+        if code == EXCEPTION_BREAKPOINT {
+            // The processor leaves the one that follows.
+            context.0.Rip = record.ExceptionAddress as u64;
+        }
         let what = [
             marked(&context.0),
             stack,
             1,
-            u64::from(record.ExceptionCode as u32),
+            u64::from(code as u32),
             record.ExceptionInformation[0] as u64,
             record.ExceptionInformation[1] as u64,
         ];
@@ -1095,15 +1476,20 @@ unsafe fn vectors(context: &CONTEXT) -> Vec<u8> {
                 out[place..place + size].copy_from_slice(std::slice::from_raw_parts(from, size));
             }
         }
-        out[512..520].copy_from_slice(&there.to_le_bytes());
-        let size = out.len() as u32;
-        out[464..468].copy_from_slice(&0x4650_5853_u32.to_le_bytes());
-        out[468..472].copy_from_slice(&(size + 4).to_le_bytes());
-        out[472..480].copy_from_slice(&there.to_le_bytes());
-        out[480..484].copy_from_slice(&size.to_le_bytes());
-        out.extend(0x4650_5845_u32.to_le_bytes());
+        mark(&mut out, there);
     }
     out
+}
+
+/// Adds the marks of Linux to what `xsave` writes: which ones there are, and the size.
+fn mark(out: &mut Vec<u8>, there: u64) {
+    out[512..520].copy_from_slice(&there.to_le_bytes());
+    let size = out.len() as u32;
+    out[464..468].copy_from_slice(&0x4650_5853_u32.to_le_bytes());
+    out[468..472].copy_from_slice(&(size + 4).to_le_bytes());
+    out[472..480].copy_from_slice(&there.to_le_bytes());
+    out[480..484].copy_from_slice(&size.to_le_bytes());
+    out.extend(0x4650_5845_u32.to_le_bytes());
 }
 
 fn words(c: &CONTEXT) -> [u64; 18] {
@@ -1198,18 +1584,32 @@ unsafe extern "system" fn exception(info: *mut EXCEPTION_POINTERS) -> i32 {
     let Some(block) = (unsafe { block.as_mut() }) else {
         return EXCEPTION_CONTINUE_SEARCH;
     };
-    let code = record.ExceptionCode;
+    let mut code = same_code(record);
+    let mut told = [
+        record.ExceptionInformation[0],
+        record.ExceptionInformation[1],
+    ];
     // The supervisor may also stop a thread when it already had an exception, of which Windows was
     // about to tell. Then it comes with the registers changed. For a breakpoint it takes one from
     // the address, as the processor leaves the one that follows.
     let stop = stop as *const () as u64;
     let is_break = code == EXCEPTION_BREAKPOINT;
-    let stopped = context.Rip == stop || is_break && context.Rip == stop - 1;
+    let mut stopped = context.Rip == stop || is_break && context.Rip == stop - 1;
+    if stopped && is_break && block.wrong[0] != 0 && block.stopped[0] & NARROW != 0 {
+        // One that was [taken](rescue) from its stack. Only these registers were changed, so from
+        // here on it is as if it had come by itself.
+        let [_, first, kind, address] = std::mem::take(&mut block.wrong);
+        (code, told) = (first as i32, [kind as usize, address as usize]);
+        [context.Rip, context.Rsp] = block.stopped;
+        context.Rip &= !NARROW;
+        context.SegCs = NARROW_CODE;
+        stopped = false;
+    }
     if code == EXCEPTION_BREAKPOINT
         && let Some(detour) = rewrite::trap(context.Rip)
     {
         context.Rip = detour;
-        return EXCEPTION_CONTINUE_EXECUTION;
+        return go_on(block, context);
     }
     let (bottom, top): (u64, u64);
     // SAFETY: only reads where the stack of Windows is, from what it documents (`NT_TIB`) and from
@@ -1234,25 +1634,62 @@ unsafe extern "system" fn exception(info: *mut EXCEPTION_POINTERS) -> i32 {
         shared::tell(&format!(
             "exception {code:x} at {:x} for {:x?} from {callers:x?}",
             context.Rip.wrapping_sub(base),
-            &record.ExceptionInformation[..2],
+            told,
         ));
         return EXCEPTION_CONTINUE_SEARCH;
+    }
+    if code == EXCEPTION_ILLEGAL_INSTRUCTION
+        && !stopped
+        && context.SegCs == NARROW_CODE
+        && memory::is_for_narrow()
+        // SAFETY: there is an instruction, that the processor does not know.
+        && unsafe { use_segment(block, context) }
+    {
+        return go_on(block, context);
     }
     if code == EXCEPTION_ACCESS_VIOLATION {
         let current: u64;
         // SAFETY: only reads a register, which `prepare` made sure there is.
         unsafe { asm!("rdfsbase {}", out(reg) current) };
         // Windows forgot it when another thread had its turn. The program tries again.
+        let runs = told[0] == EXECUTE;
+        // For a program of 32 bits it also puts back its segment.
+        let is_other = context.SegFs != DATA && block.registers.is_narrow;
         // Only for what uses it: with a debugger, Windows forgets it at every exception.
-        let runs = record.ExceptionInformation[0] == EXECUTE;
-        // SAFETY: it was running, so it is there. An instruction may end in another page, but not
-        // its prefixes.
-        if current != block.pointer && !runs && unsafe { rewrite::is_with_pointer(context.Rip) } {
+        if (current != block.pointer || is_other)
+            && !runs
+            // SAFETY: it was running, so it is there. An instruction may end in another page, but
+            // not its prefixes.
+            && unsafe { rewrite::is_with_pointer(context.Rip) }
+        {
             // SAFETY: Windows does not use this register.
             unsafe { asm!("wrfsbase {}", in(reg) block.pointer) };
             return go_on(block, context);
         }
-        let is_unknown = record.ExceptionInformation[1] == usize::MAX;
+        let is_unknown = told[1] == usize::MAX;
+        let is_narrow = context.SegCs == NARROW_CODE;
+        let may_call = is_unknown && !stopped && is_narrow && block.registers.is_narrow;
+        // SAFETY: the instruction was running.
+        if may_call && unsafe { rewrite::is_narrow_call_at(context.Rip) } {
+            // A call whose code could not be changed.
+            context.R11 = &raw mut *block as u64;
+            context.R10 = context.Rip + 2;
+            context.Rip = enter_narrow_here as *const () as u64;
+            context.EFlags = 0x202;
+            be_wide(context);
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        // Not all of what looks like it was changed. This is sure, because it runs.
+        if !stopped
+            && is_narrow
+            && !runs
+            && block.registers.is_narrow
+            // SAFETY: as above.
+            && let Some((at, value)) = unsafe { rewrite::segment_at(context.Rip) }
+            && memory::change_code(at, value)
+        {
+            return go_on(block, context);
+        }
         // SAFETY: as above.
         if is_unknown && !stopped && unsafe { use_segment(block, context) } {
             return go_on(block, context);
@@ -1284,11 +1721,7 @@ unsafe extern "system" fn exception(info: *mut EXCEPTION_POINTERS) -> i32 {
             false => None,
         }
     } else {
-        let [kind, address] = [
-            record.ExceptionInformation[0],
-            record.ExceptionInformation[1],
-        ]
-        .map(|n| n as u64);
+        let [kind, address] = told.map(|n| n as u64);
         let Some(info) = explain(code, kind, address, &mut state) else {
             return EXCEPTION_CONTINUE_SEARCH;
         };
@@ -1303,6 +1736,15 @@ unsafe extern "system" fn exception(info: *mut EXCEPTION_POINTERS) -> i32 {
     context.EFlags = 0x202;
     be_wide(context);
     EXCEPTION_CONTINUE_EXECUTION
+}
+
+/// What kind of exception it is: Windows has other numbers for two of those of code of 32 bits.
+fn same_code(record: &EXCEPTION_RECORD) -> i32 {
+    match record.ExceptionCode {
+        STATUS_WX86_BREAKPOINT => EXCEPTION_BREAKPOINT,
+        STATUS_WX86_SINGLE_STEP => EXCEPTION_SINGLE_STEP,
+        code => code,
+    }
 }
 
 /// Goes on with the program after an exception, with what `context` says.
@@ -1332,6 +1774,11 @@ unsafe extern "C" fn narrow() {
     naked_asm!(
         // Those of the block have nothing now.
         "mov [r11 + {rax}], rax",
+        "cmp byte ptr [r11 + {is_narrow}], 0",
+        "je 2f",
+        "mov eax, {data}",
+        "mov fs, eax",
+        "2:",
         "mov rax, [r11 + {pointer}]",
         "wrfsbase rax",
         "mov rax, [r11 + {rax}]",
@@ -1339,6 +1786,8 @@ unsafe extern "C" fn narrow() {
         "mov r11, [r11 + {r11}]",
         "iretq",
         rax = const REGISTERS + offset_of!(Registers, rax),
+        is_narrow = const REGISTERS + offset_of!(Registers, is_narrow),
+        data = const DATA,
         pointer = const offset_of!(Block, pointer),
         exact = const offset_of!(Block, exact),
         r11 = const offset_of!(Block, r11),
@@ -1385,17 +1834,25 @@ unsafe fn use_segment(block: &mut Block, context: &mut CONTEXT) -> bool {
         context.Rip += instruction.len() as u64;
         return true;
     }
+    let is_apart = is_narrow && memory::is_for_narrow();
+    // SAFETY: as above.
+    let own = is_apart.then(|| unsafe { rewrite::load_of_gs(context.Rip) });
+    let own = own.flatten();
+    let instruction = own.unwrap_or(instruction);
     let is_load = matches!(
         instruction.code(),
         Code::Mov_Sreg_rm16 | Code::Mov_Sreg_r32m16 | Code::Mov_Sreg_r64m16
     );
-    if !is_load || instruction.op0_register() != Register::FS {
+    if !is_load || own.is_none() && instruction.op0_register() != Register::FS {
         return false;
     }
-    let pointer = block.pointer;
+    let (in_fs, in_gs) = match is_apart {
+        true => (block.pointer, block.pointer()),
+        false => (block.pointer, other_pointer()),
+    };
     let value = |register: Register| match register {
-        Register::FS => Some(pointer),
-        Register::GS => Some(other_pointer()),
+        Register::FS => Some(in_fs),
+        Register::GS => Some(in_gs),
         r if r.is_segment_register() => Some(0),
         r => general(context, r),
     };
@@ -1410,14 +1867,23 @@ unsafe fn use_segment(block: &mut Block, context: &mut CONTEXT) -> bool {
     let Some(selector) = selector.map(|s| s as u16 as usize) else {
         return false;
     };
+    if own.is_some() && [DATA, WINDOWS_DATA].contains(&(selector as u16)) {
+        // What it has now, as the program has read.
+        context.Rip += instruction.len() as u64;
+        return true;
+    }
     // The rest are of the computer, or of the process.
     if selector & 7 != 3 || !SEGMENTS.contains(&(selector >> 3)) {
         return false;
     }
     let address = block.segments[(selector >> 3) - SEGMENTS.start];
-    block.set_pointer(address);
+    if is_apart && own.is_none() {
+        block.set_apart(address);
+    } else {
+        block.set_pointer(address);
+    }
     // SAFETY: Windows does not use this register.
-    unsafe { asm!("wrfsbase {}", in(reg) address) };
+    unsafe { asm!("wrfsbase {}", in(reg) block.pointer) };
     context.Rip += instruction.len() as u64;
     true
 }

@@ -9,6 +9,7 @@ use std::ffi::c_void;
 use std::ops::Range;
 use std::ptr::{null, null_mut};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Once, OnceLock};
 
 use windows_sys::Win32::Foundation::HANDLE;
@@ -52,12 +53,37 @@ const FAR: [Range<u64>; 3] = [
 ];
 /// Where programs that cannot be moved go. Windows keeps a page of its own at 0x7ffe0000.
 const LOW: Range<u64> = 0x40_0000..0x7000_0000;
+/// The same in containers whose programs are all of 32 bits: what is before is of Windows, which has
+/// the first thread there, and in a jail nobody can ask it for another place. Those programs start at
+/// 0x8048000, or anywhere. What is lost is where Wine puts old programs of Windows that cannot be
+/// moved.
+const LOW_FOR_NARROW: Range<u64> = 0x400_0000..LOW.end;
+static IS_FOR_NARROW: AtomicBool = AtomicBool::new(false);
+
+/// To be told, first of all, that the programs of this container are of 32 bits.
+pub fn be_for_narrow() {
+    IS_FOR_NARROW.store(true, Ordering::Relaxed);
+}
+
+/// Whether that was said.
+pub fn is_for_narrow() -> bool {
+    IS_FOR_NARROW.load(Ordering::Relaxed)
+}
+
+fn low_range() -> Range<u64> {
+    if is_for_narrow() { LOW_FOR_NARROW } else { LOW }
+}
 /// What Windows keeps in every process: a page that tells the time and what it is, and nobody can
 /// change. Libraries of Windows look there for it, so Wine wants a page of its own there.
 const TOLD: Range<u64> = 0x7ffe_0000..0x7fff_0000;
 /// Where that is instead, the end of [`LOW`], as the code that uses it is
 /// [changed](rewrite::use_page_apart).
 const TOLD_APART: Range<u64> = 0x6fff_0000..0x7000_0000;
+/// Where programs of 32 bits have what makes their calls, always the same for their code to be used
+/// again.
+pub const DOOR: u64 = 0x6ffe_f000;
+/// And before it, what tells the time to them.
+pub const QUICK: u64 = DOOR - PAGE;
 
 /// Where the contents of an address are, for this program.
 pub fn there(address: u64) -> u64 {
@@ -245,6 +271,8 @@ pub struct Memory {
     /// The pages that tell that a stack has overflowed.
     watched: BTreeSet<u64>,
     low: bool,
+    /// The program is of 32 bits: all that it has is in [`LOW`].
+    narrow: bool,
     cards: bool,
     /// What it has of [`BETWEEN`] and [`ABOVE`], besides [`early`].
     more: Vec<Range<u64>>,
@@ -253,6 +281,8 @@ pub struct Memory {
     libraries: bool,
     /// Whether there is, or was, memory left for [later](Contents::Later).
     later: bool,
+    /// Exceptions of this program do not fit in its stacks, though Windows could write them there.
+    has_short_stacks: bool,
     /// The last piece of it that was given, as asking Windows again is slower than most calls.
     now: Cell<(u64, u64)>,
 }
@@ -270,7 +300,7 @@ pub fn is_apart(address: u64) -> bool {
 
 /// Whether what may be at an address is only for those: programs that cannot move are elsewhere.
 pub fn has_libraries(address: u64) -> bool {
-    is_apart(address) && !LOW.contains(&address)
+    is_apart(address) && !low_range().contains(&address)
 }
 
 /// Whether code changes in the same way at two addresses.
@@ -302,7 +332,8 @@ pub fn reserve() -> Result<bool, String> {
     let process = own_process();
     let large = take(process, &HIGH) && fill(process, &HIGH).is_ok() && take(process, &VIEWS);
     if large && FAR.iter().all(|range| take(process, range)) {
-        Ok(take(process, &LOW))
+        // For programs of 32 bits it was [before](reserve_early).
+        Ok(is_for_narrow() || take(process, &LOW))
     } else {
         Err("the addresses for the program are taken".into())
     }
@@ -365,9 +396,9 @@ fn add_touching(all: &mut Vec<Range<u64>>, mut new: Range<u64>) {
 }
 
 /// Reserves in a process that has not started the addresses where Windows would put its own later,
-/// with more of them for graphics cards. Returns whether they were free.
-pub fn reserve_early(process: HANDLE, cards: bool) -> bool {
-    take(process, &early(cards))
+/// with more of them for graphics cards, or for programs of 32 bits. Returns whether they were free.
+pub fn reserve_early(process: HANDLE, cards: bool, narrow: bool) -> bool {
+    take(process, &early(cards)) && (!narrow || take(process, &LOW_FOR_NARROW))
 }
 
 /// Something to do for a child to have the same memory.
@@ -871,7 +902,7 @@ impl Memory {
         ]);
         pieces.extend(FAR.map(|range| (range.start, (range.end, Kind::Hole))));
         if low {
-            pieces.insert(LOW.start, (LOW.end, Kind::Hole));
+            pieces.insert(low_range().start, (low_range().end, Kind::Hole));
         }
         let early = early(cards);
         pieces.insert(early.start, (early.end, Kind::Hole));
@@ -885,10 +916,12 @@ impl Memory {
             with_room: BTreeSet::new(),
             watched: BTreeSet::new(),
             low,
+            narrow: false,
             cards,
             more: Vec::new(),
             libraries: false,
             later: false,
+            has_short_stacks: false,
             now: Cell::default(),
         }
     }
@@ -969,7 +1002,11 @@ impl Memory {
             fill(own_process(), &HIGH)?;
         }
         let far = FAR.map(|range| (range, true));
-        let others = [(VIEWS, true), (LOW, self.low), (early(self.cards), true)];
+        let others = [
+            (VIEWS, true),
+            (low_range(), self.low),
+            (early(self.cards), true),
+        ];
         for (range, there) in others.into_iter().chain(far) {
             if there {
                 self.make_hole(&range)?;
@@ -1001,7 +1038,7 @@ impl Memory {
         self.regions.iter().map(|(&start, region)| {
             let note = if self.stack.contains(&start) {
                 "[stack]"
-            } else if start == HIGH.start && !self.heap.is_empty() {
+            } else if start == self.heap.start && !self.heap.is_empty() {
                 "[heap]"
             } else if region.kind == Contents::Shared {
                 "shared"
@@ -1379,9 +1416,11 @@ impl Memory {
         // SAFETY: just put there, and all rights are given.
         let code = unsafe { std::slice::from_raw_parts_mut(start as *mut u8, size as usize) };
         let mut detours = (start, Vec::new());
-        if let Some(plan) =
-            shared::privately(|| rewrite::plan(code, start, codes.parts(0), || codes.functions(0)))
-        {
+        if let Some(plan) = shared::privately(|| {
+            rewrite::plan(code, start, self.narrow, codes.parts(0), || {
+                codes.functions(0)
+            })
+        }) {
             let at = match self::pages(plan.room() as u64)? {
                 0 => start,
                 size => self.find_near(&range, size)?,
@@ -1552,7 +1591,7 @@ impl Memory {
             && range.end.is_multiple_of(PAGE)
             && (inside(&(HIGH.start..VIEWS.end))
                 || FAR.iter().any(inside)
-                || self.low && inside(&LOW)
+                || self.low && inside(&low_range())
                 || inside(&early(self.cards))
                 || !self.more.is_empty() && self.is_whole(range));
         if ok { Ok(()) } else { Err(Errno::NOMEM) }
@@ -1578,11 +1617,19 @@ impl Memory {
     /// The same below 2 GB; `None` if Windows has not left those addresses to the program.
     pub fn find_low(&self, size: u64) -> Result<Option<u64>, Errno> {
         let size = pages(size)?;
-        let all = LOW.start..TOLD_APART.start;
-        self.low.then(|| self.find_in(&all, size)).transpose()
+        let all = low_range().start..TOLD_APART.start;
+        self.low.then(|| self.find_only_in(&all, size)).transpose()
     }
 
     fn find_in(&self, all: &Range<u64>, size: u64) -> Result<u64, Errno> {
+        match self.narrow {
+            true => self.find_only_in(&(low_range().start..QUICK), size),
+            false => self.find_only_in(all, size),
+        }
+    }
+
+    /// The same, also if a program of 32 bits cannot get there.
+    fn find_only_in(&self, all: &Range<u64>, size: u64) -> Result<u64, Errno> {
         let mut top = all.end;
         for (&start, region) in self.regions.range(all.clone()).rev() {
             if top - region.end.min(top) >= size {
@@ -1598,6 +1645,10 @@ impl Memory {
     /// A free place of `size` bytes within reach of a jump from all of `code`.
     fn find_near(&mut self, code: &Range<u64>, size: u64) -> Result<u64, Errno> {
         const REACH: u64 = i32::MAX as u64 - (1 << 20);
+        if self.narrow {
+            // All is within reach, and the heap needs what follows the program.
+            return self.find(size);
+        }
         let lowest = code.end.saturating_sub(REACH);
         let highest = code.start + REACH;
         let mut candidates = vec![code.end];
@@ -1733,7 +1784,7 @@ impl Memory {
 
     /// Whether the process has to be [watched](crate::deep).
     pub fn is_deep(&self) -> bool {
-        self.later || self.libraries
+        self.later || self.libraries || self.has_short_stacks
     }
 
     /// Makes sure that there is memory in `range`, if it was left for later.
@@ -1768,9 +1819,41 @@ impl Memory {
         self.clone()
     }
 
-    /// Memory for a program, which will have files in it.
-    pub fn map_for_files(&mut self, size: u64) -> Result<u64, Errno> {
-        let at = self.find_in(&VIEWS, pages(size)?)?;
+    /// Memory for a program, or for what loads it, which will have files in it.
+    pub fn map_for_files(&mut self, size: u64, is_first: bool) -> Result<u64, Errno> {
+        let size = pages(size)?;
+        // One of 32 bits goes first, for the heap to have the room that follows.
+        let first = low_range().start..low_range().start.saturating_add(size);
+        let at = match self.narrow && is_first && self.is_free(&first) {
+            true => first.start,
+            false => self.find_in(&VIEWS, size)?,
+        };
+        self.map(Some(at), size, Rights::WRITE)
+    }
+
+    /// To be told, before anything else, that the program is of 32 bits. Returns where it can call, and
+    /// where it has the functions that need no call.
+    pub fn be_narrow(&mut self, has_short_stacks: bool) -> Result<[u64; 2], Errno> {
+        if !self.low {
+            return Err(Errno::NOEXEC);
+        }
+        self.narrow = true;
+        self.has_short_stacks = has_short_stacks;
+        let mut all = crate::vdso::narrow().to_vec();
+        all.resize(PAGE as usize, 0);
+        all.extend(crate::thread::door());
+        self.put_detours(QUICK, 2 * PAGE, &all)?;
+        Ok([DOOR, QUICK])
+    }
+
+    /// Makes the heap of a program of 32 bits start here.
+    pub fn start_heap(&mut self, at: u64) {
+        self.heap = at..at;
+    }
+
+    /// Somewhere to leave things that a program of 32 bits cannot get to.
+    pub fn map_apart(&mut self, size: u64) -> Result<u64, Errno> {
+        let at = self.find_only_in(&HIGH, pages(size)?)?;
         self.map(Some(at), size, Rights::WRITE)
     }
 
@@ -2205,7 +2288,7 @@ impl Memory {
         rewrite::use_page_apart(code);
         let plan = shared::privately(|| {
             let parts = rewrite::fixed_places(code);
-            rewrite::plan(code, range.start, Some(parts), Vec::new)
+            rewrite::plan(code, range.start, false, Some(parts), Vec::new)
         });
         if let Some(plan) = plan {
             let at = match pages(plan.room() as u64)? {
@@ -2286,7 +2369,9 @@ impl Memory {
         }
         let parts = codes.parts(after).or_else(|| self.library_parts(range));
         let Some(plan) = shared::privately(|| {
-            rewrite::plan(code, range.start, parts, || codes.functions(after))
+            rewrite::plan(code, range.start, self.narrow, parts, || {
+                codes.functions(after)
+            })
         }) else {
             codes.keep(before, code, range.start, range.start, &[]);
             return Ok(());
@@ -2493,6 +2578,30 @@ fn commit(range: &Range<u64>, rights: Rights) -> Result<(), Errno> {
 
 fn set_rights(range: &Range<u64>, rights: Rights, own: bool) -> Result<(), Errno> {
     set_rights_in(own_process(), range, rights, own)
+}
+
+/// Changes a byte of the code that this thread was running, which goes on being so meanwhile for
+/// others. No other process sees it. Returns whether it could.
+pub fn change_code(at: u64, value: u8) -> bool {
+    // First as for files, which have to stay as they are.
+    [PAGE_EXECUTE_WRITECOPY, PAGE_EXECUTE_READWRITE]
+        .into_iter()
+        .any(|rights| {
+            let mut old = 0;
+            let place = at as *const c_void;
+            // SAFETY: the page is there, as its code was running, and it can still be run. A byte
+            // is written at once.
+            unsafe {
+                if VirtualProtectEx(own_process(), place, 1, rights, &mut old) == 0 {
+                    return false;
+                }
+                (*(at as *const std::sync::atomic::AtomicU8))
+                    .store(value, std::sync::atomic::Ordering::SeqCst);
+                VirtualProtectEx(own_process(), place, 1, old, &mut old);
+                FlushInstructionCache(GetCurrentProcess(), place, 1);
+            }
+            true
+        })
 }
 
 fn set_rights_in(
