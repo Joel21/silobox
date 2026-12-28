@@ -45,6 +45,7 @@ check processes '[23]' '$s run alpine sh -c "ls /proc | grep -c ^[0-9]"'
 mkdir "$work/d"; echo one > "$work/d/f"
 check folder one '$s run -v "$work/d:/d" alpine cat /d/f'
 check writes "two $(id -un)" '$s run -v "$work/d:/d" alpine sh -c "echo two > /d/g"; echo $(cat "$work/d/g") $(stat -f %Su "$work/d/g")'
+check keeps-modes "750 1000 2001-02-03" '$s run -v "$work/d:/d" alpine sh -c "echo x > /d/m; sync; chmod 750 /d/m; chown 1000 /d/m; touch -d 2001-02-03 /d/m"; echo $($s run -v "$work/d:/d" alpine sh -c "stat -c \"%a %u\" /d/m; date -r /d/m +%F")'
 check only-read "*ead-only*" '$s run -v "$work/d:/d:ro" alpine sh -c "echo x > /d/h"'
 check a-file one '$s run -v "$work/d/f:/etc/f" alpine cat /etc/f'
 mkdir "$work/other" "$work/d/sub"; echo x > "$work/other/secret"; ln -s "$work/other" "$work/d/out"
@@ -53,6 +54,11 @@ check fills "*repositories*" '$s run -v nt-volume:/etc/apk alpine true; $s run -
 check many-files "4501500 3000" '$s run -v nt-names:/v alpine sh -c "mkdir -p /v/a; for i in \$(seq 3000); do echo \$i > /v/a/.t\$i; mv /v/a/.t\$i /v/a/f\$i; done; mv /v/a /v/b"; $s run -v nt-names:/v alpine sh -c "cat /v/b/f* | awk \"{s+=\\\$1} END {print s, NR}\""; $s volume rm nt-names >/dev/null'
 check watch "*n*/data*new*" '$s run -d --name nt4 -v "$work/d:/data" alpine inotifyd - /data >/dev/null; sleep 1; echo x > "$work/d/new"; sleep 1.5; $s logs nt4; $s rm -f nt4 >/dev/null'
 check tmpfs drwxrwxrwt '$s run --tmpfs /srv alpine sh -c "ls -ld /srv | cut -d\" \" -f1"'
+# The clock of another thread.
+check clock-of-another fine '$s run alpine sh -c "apk add -q python3 && python3 -c \"
+import threading, time
+e = threading.Event(); t = threading.Thread(target=e.wait); t.start()
+time.clock_gettime(time.pthread_getcpuclockid(t.ident)); e.set(); print(1)\"" >/dev/null && echo fine'
 # Limits.
 check memory $((64<<20)) '$s run -m 64m alpine cat /sys/fs/cgroup/memory.max'
 check too-much 137 '$s run -m 32m alpine sh -c "tail /dev/zero" 2>/dev/null; echo $?'
@@ -149,6 +155,7 @@ check power-cut "10000" '$s run -d --name nt4 -e POSTGRES_PASSWORD=x -v nt-data:
 check java "*21.*" '$s run eclipse-temurin:21-alpine java -version'
 check node "*42*" '$s run node:22-alpine node -e "console.log(6*7)"'
 check go "*done" '$s run -v "$here/ends.go:/ends.go:ro" golang:1-alpine sh -c "go build -o /ends /ends.go && /ends 2>&1"'
+check profile "[!F]*compared" 'bash "$here/profile.sh" "$s"'
 clean
 check left "" 'sleep 1; pgrep -fl "silobox (supervise|linux-worker)"'
 echo "$good good, $bad bad"; [ $bad = 0 ]
