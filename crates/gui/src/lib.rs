@@ -6,11 +6,13 @@ mod client;
 mod new;
 mod rfb;
 mod screen;
+mod sound;
 #[cfg(unix)]
 mod terminal;
 
 pub use app::App;
-pub use client::{Place, set_place};
+pub use client::{Place, offer, set_place};
+pub use silobox_host::SCALE;
 
 /// Shows it until it is closed.
 pub fn run(options: eframe::NativeOptions) -> eframe::Result {

@@ -81,6 +81,10 @@ END
 $s build -t pt-build "$work/b" >"$work/log" 2>&1 || tail -5 "$work/log"
 check built "built 1000 0 sent" "$($s run --rm pt-build)"
 check built-without "*No such file*" "$($s run --rm pt-build ls /a.c 2>&1)"
+# Who sends a message, and to where, as with namespaces.
+if gcc -O2 -static "$here/senders.c" -o "$work/d/senders" 2>/dev/null; then
+    check senders "$(cat "$here/senders.txt")" "$($s run --rm -v "$work/d:/d" alpine /d/senders 2>&1)"
+fi
 # Linux seen from inside. Those that are not said are not the same as with namespaces.
 if gcc -O2 -static -pthread "$here/stopped.c" -o "$work/d/stopped" 2>/dev/null; then
     check stopped "*many signals*" "$(timeout 60 $s run --rm -v "$work/d:/d" alpine /d/stopped 2>&1)"
@@ -88,6 +92,8 @@ fi
 cp "$here/ends.go" "$here/newer.c" "$work/d/"
 check go "*done*" "$(timeout 300 $s run --rm -v "$work/d:/d" -w /d golang:1.25-alpine sh -c 'go build -o /tmp/e ends.go && /tmp/e' 2>&1 | tail -3)"
 check glibc "Debian*" "$($s run --rm debian:stable-slim sh -c '. /etc/os-release; echo $NAME' 2>/dev/null)"
+# With `umask` everything can be taken away, also from who makes it.
+check umask "0 0 100 40 640 640" "$($s run --rm debian:stable-slim sh -c 'cd /tmp; umask 777; >a; mkdir b; umask 200; mkdir -m 100 c; umask 0; mkdir -m 40 d; groupadd -g 101 some && echo $(stat -c %a a b c d /etc/gshadow /etc/gshadow-)' 2>&1)"
 check apt "0" "$($s run --rm debian:stable-slim sh -c 'apt-get update && apt-get install -y --no-install-recommends file && file /bin/sh' >"$work/log" 2>&1; echo $?)"
 [[ -s "$work/log" ]] && grep -E "^(E|W|dpkg)" "$work/log" | head -5
 # Programs of Windows.

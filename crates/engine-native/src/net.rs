@@ -468,8 +468,10 @@ pub fn names(extra: &Extra) -> String {
 }
 
 /// Gives each packet that comes to a container or goes from it to `to`, until it says that it is
-/// enough, or the container ends.
+/// enough, or the container ends. The first one is empty.
 pub fn capture(process: i32, mut to: impl FnMut(Duration, &[u8]) -> bool) -> io::Result<()> {
+    /// `PACKET_OUTGOING`, which the crate does not have for Android.
+    const GOES: u8 = 4;
     let network = File::open(format!("/proc/{process}/ns/net"))?;
     let all = i32::from((libc::ETH_P_ALL as u16).to_be());
     let packets = within(&network, || {
@@ -486,6 +488,10 @@ pub fn capture(process: i32, mut to: impl FnMut(Duration, &[u8]) -> bool) -> io:
     drop(network);
     let container = sys::open_process(process)?;
     let mut buffer = vec![0_u8; 1 << 17];
+    // One with nothing says that it has begun.
+    if !to(Duration::ZERO, &[]) {
+        return Ok(());
+    }
     loop {
         let mut wait = [packets.as_raw_fd(), container.as_raw_fd()].map(|fd| libc::pollfd {
             fd,
@@ -509,10 +515,12 @@ pub fn capture(process: i32, mut to: impl FnMut(Duration, &[u8]) -> bool) -> io:
             let read = libc::recvfrom(packets.as_raw_fd(), to, room, 0, whose, &mut size);
             (sys::check(read as i64)?, from)
         };
-        // Not what it says to itself, nor what is not of IP.
+        // Only what is of IP. What this computer says to a published port comes by the interface of
+        // the container for itself, where each packet is seen when it goes and when it comes.
         let protocol = i32::from(u16::from_be(from.sll_protocol));
         let is_ip = protocol == libc::ETH_P_IP || protocol == libc::ETH_P_IPV6;
-        if from.sll_ifindex == 1 || !is_ip {
+        let is_again = from.sll_ifindex == 1 && from.sll_pkttype == GOES;
+        if is_again || !is_ip {
             continue;
         }
         let time = SystemTime::now()

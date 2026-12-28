@@ -86,6 +86,8 @@ try {
         $cards = @(nvidia-smi -L).Count
         Test 'graphics cards' "^$cards$" (sb run --rm --gpus all debian sh -c 'nvidia-smi -L | grep -c UUID')
         Test 'one graphics card' '^1$' (sb run --rm --gpus device=0 debian sh -c 'nvidia-smi -L | grep -c UUID')
+        Test 'shared memory of a card' '^shared: 0 wrong$' `
+            (sb run --rm --gpus all -v "${PSScriptRoot}:/tests:ro" python:3.12-slim python /tests/cards.py)
     }
 
     sb run -d --name test-web -p 127.0.0.1:18080:80 nginx:alpine | Out-Null
@@ -339,7 +341,7 @@ print(seen > 25, good)
     $text = sb run --rm -v "$PSScriptRoot\overflow.c:/overflow.c:ro" alpine sh -c 'apk add -q gcc musl-dev && gcc -O1 -pthread -o /overflow /overflow.c && /overflow'
     Test 'a stack that overflows' 'recovered 3 times the child, 3 the threads, 12 without a handler, signal 11$' ($text -join ' ')
     $text = sb run --rm -v "$PSScriptRoot\forks.c:/f.c:ro" alpine sh -c 'apk add -q gcc musl-dev && gcc -O2 -o /f /f.c && /f'
-    Test 'children wherever Windows has its own' ' forks, \d without memory code 0$' "$text code $LASTEXITCODE"
+    Test 'children wherever Windows has its own' ' 60 forks, 0 without memory code 0$' "$text code $LASTEXITCODE"
     $text = sb run --rm -v "$PSScriptRoot\vectors.c:/v.c:ro" alpine sh -c 'apk add -q gcc musl-dev && gcc -O2 -pthread -o /v /v.c && /v'
     Test 'vector registers' '^alone 0 0 signals 0 0 1 threads 0$' ($text -join ' ')
     # Programs of 32 bits: in an image of them, and alone in one of 64.

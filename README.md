@@ -51,12 +51,13 @@ them, nor images for x86-64.
 - **Packets**: `capture` saves the ones of a container, or the IPv4 ones of the computer, in a file for Wireshark,
   with no driver to install. In Linux containers `tcpdump` and `tshark` work too. As what their programs send goes
   through no wire, their packets are made from it: the data, its order and its time are real, but retransmissions,
-  windows and the like are not there to be seen, and neither are the packets of the rest of the computer.
+  windows and the like are not there to be seen, and neither are the packets of the rest of the computer. On Linux
+  the packets are real, and `capture` also has what the container says to itself.
 - **Files**: shared folders and volumes, also read-only. Programs in Linux containers are told at once of what
   changes in them, also from Windows (`inotify`), so servers that reload on save do it.
 - **Graphics cards**: `--gpus all`, with the driver of the computer; the image needs none. CUDA has been tried
   with two NVIDIA cards. Linux images need glibc for it, such as `debian` or `python:slim`: `nvidia-smi` and PyTorch,
-  with `DataLoader` and several processes, `llama.cpp`, and `ffmpeg` with NVENC and NVDEC, work in them, and
+  with `DataLoader`, several processes and NCCL between two cards, `llama.cpp`, and `ffmpeg` with NVENC and NVDEC, work in them, and
   `--gpus device=1` chooses the card. In Windows images, which have to be Server Core and not Nano Server, CUDA,
   `llama.cpp`, Vulkan, Direct3D 11, NVENC and the encoder of a Radeon have been tried. There `--gpus device=1` hides the
   other cards from the programs, but is not a barrier against one that wants to find them.
@@ -71,10 +72,11 @@ them, nor images for x86-64.
 - **`app`**: a program of another system, by itself: `silobox app setup.exe` on Linux and Android, with Wine, or
   `silobox app ./tool` for one of Linux on Windows. It sees its folder, the current one and those of the files that it is given, and keeps
   its settings in a volume. It has to be for the processor of the computer. Applications of
-  Android (`.apk`) are run on Linux and Windows by [Android Translation Layer](https://gitlab.com/android_translation_layer/android_translation_layer), which
+  Android (`.apk`) are run on Linux, Windows and Android by [Android Translation Layer](https://gitlab.com/android_translation_layer/android_translation_layer), which
   is young: simple ones work, and most of those of the shops ask for something that it does not have yet. Windows are shown
   in the screen of the computer on Linux, and in one of silobox where programs of Linux do not know the screen, or with `--screen`:
-  then the program does not see the other windows, nor what is written in them. There is no sound there yet. Programs
+  then the program does not see the other windows, nor what is written in them. What
+  they play is heard, and they cannot listen. Programs
   of macOS for Intel, without windows, are run on Linux and Windows by [Darling](https://www.darlinghq.org), as `silobox app ./jq-macos-amd64 . a.json`: each
   takes about 1 s to start.
 - **`ui`**: everything at a glance in the terminal, in the manner of [lazydocker](https://github.com/jesseduffield/lazydocker):
@@ -115,8 +117,11 @@ You need Linux for x86-64 or arm64 with kernel 5.13 or later, systemd, and two p
 `target/release/silobox` in your `PATH`. `silobox doctor` tells what is missing. Ubuntu 24.04 and later do not let
 programs without a profile make containers without being root, and `doctor` prints the profile to add.
 
-Where nobody can have namespaces, `SILOBOX_PLAIN=1` makes containers without them, as on Android. It needs
-`silobox-guest` beside `silobox`: `cargo build --release` in `crates/guest`. They are not closed, as [SECURITY.md](SECURITY.md) says.
+Where nobody can have namespaces, or Linux is older, `SILOBOX_PLAIN=1` makes containers without them, as on Android, and
+nothing has to be installed. It needs `silobox-guest` beside `silobox`: `cargo build --release` in `crates/guest`. They
+are not closed, as [SECURITY.md](SECURITY.md) says. That is how it has been tried in a cluster with Linux 4.18 and
+without being root: with `--gpus all`, NCCL between the A100 of two nodes goes over InfiniBand as fast as outside
+the containers, 11.6 GB/s.
 
 For images of 32 bits on ARM, put `silobox-arm` there too: `cargo build --release` in `crates/arm`.
 
@@ -125,7 +130,8 @@ For images of 32 bits on ARM, put `silobox-arm` there too: `cargo build --releas
 You need Android 12 or later, for arm64 or x86-64. [`crates/android/build.sh`](crates/android/build.sh) makes the application, which has
 the same window as `silobox-gui` and a terminal. It needs no root, no virtual machine and no other application. Tried only in
 emulators of x86-64 with Android 12, 15 and 17, with Alpine, Debian with `apt`, gcc, Python, Go, nginx and Wine ([test](tests/android/containers.sh)); the programs of arm64 have been
-tried on Linux. Containers go on with the application out of sight. In them:
+tried on Linux. Containers go on with the application out of sight. `Open`, or opening or sharing an `.apk` or a program of
+Windows with it from another application, runs it with `silobox app`, after asking. In containers:
 
 - Programs are not closed: they can do what the application can. Do not run what you would not install.
 - There are no limits of memory or CPU, no networks of their own (each container has another address of the telephone itself), and
@@ -155,8 +161,8 @@ options. Some things differ from Docker:
   container, and make spaces of names, which on Windows and macOS are only seen inside it.
 - **On Linux**, `run` also takes the other `--cap-add`, `--cap-drop`, `--privileged`, `--read-only`, `--init`, `--device`,
   `--ulimit`, `--pids-limit`, `--shm-size`, `--sysctl`, `--network host` and others of Docker. On Windows they do nothing
-  and it is said. As root it also works, with its files in `/var/lib/silobox`. `--gpus` has only been tried in WSL so
-  far, with NVIDIA.
+  and it is said. As root it also works, with its files in `/var/lib/silobox`. `--gpus` has been tried with
+  NVIDIA, in WSL and, without namespaces, in a cluster.
 - **Linux or Windows.** If an image exists for both, silobox takes the Linux one, unless told
   `--platform windows`.
 - **On macOS**, the same as on Windows holds for Linux images. Limits of memory are looked at every few

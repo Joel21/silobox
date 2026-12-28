@@ -1,0 +1,13 @@
+sent 5
+5 hello, 1 files
+other end: 1, 0 0
+from 1, 0 0: 5 hello, 1 files
+from 1, 0 0: 5 alone, 0 files
+to a path 5
+5 hello, 1 files
+bind 0
+two 2, 5 6
+5 first, 0 files
+6 second, 0 files
+-1 Invalid argument
+as root: -1 Operation not permitted

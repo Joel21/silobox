@@ -178,10 +178,10 @@ pub fn checks(host: &Host) -> Vec<Check> {
         }
     }
     if host.plain {
-        if host.version() >= (4, 19) {
+        if host.version() >= (4, 18) {
             add("linux", Verdict::Ok, host.kernel.clone());
         } else {
-            let why = format!("{}: not tried before 4.19", host.kernel);
+            let why = format!("{}: not tried before 4.18", host.kernel);
             add("linux", Verdict::Warn, why);
         }
         if is_beside(["silobox-guest", "libsilobox-guest.so"]) {
@@ -200,7 +200,10 @@ pub fn checks(host: &Host) -> Vec<Check> {
     if host.version() >= (5, 13) {
         add("linux", Verdict::Ok, host.kernel.clone());
     } else {
-        let why = format!("{}: 5.13 or newer is required", host.kernel);
+        let why = format!(
+            "{}: 5.13 or newer is required, or SILOBOX_PLAIN=1 for containers that are not closed",
+            host.kernel
+        );
         add("linux", Verdict::Fail, why);
     }
     if host.root {

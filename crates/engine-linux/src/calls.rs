@@ -46,7 +46,7 @@ pub static TRACE: LazyLock<bool> = LazyLock::new(|| {
 });
 
 /// The same for those that do not get memory. With `memory`, it is only this.
-static MEMORY: LazyLock<bool> =
+pub static MEMORY: LazyLock<bool> =
     LazyLock::new(|| std::env::var_os("SILOBOX_TRACE").is_some_and(|v| v == "memory"));
 
 /// The same for what programs do wrong. With `faults`, it is only this.
@@ -78,7 +78,7 @@ pub unsafe extern "C" fn serve(block: *mut Block) {
             }
             return;
         }
-        if !is_narrow && let Some(status) = gpu::serve(number, a[0]) {
+        if !is_narrow && let Some(status) = gpu::serve(number, &a) {
             block.registers.set_answer(status);
             return;
         }

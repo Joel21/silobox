@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use eframe::egui::emath::GuiRounding as _;
 use eframe::egui::{
     self, Color32, ColorImage, Context, CornerRadius, Event, EventFilter, Key, Modifiers,
     MouseWheelUnit, PointerButton, Pos2, Rect, Sense, TextureHandle, TextureOptions, Ui,
@@ -19,9 +20,10 @@ use eframe::egui::{
 
 use crate::client::{self, Owned};
 use crate::rfb::{self, News, Part};
+use crate::sound::Sound;
 
-/// Where the server of X listens for who looks, in its container.
-const SOCKET: &str = "local:/run/screen";
+/// Goes to where the server of X listens for who looks, in its container, once it does.
+const LOOK: &str = "until [ -S /run/screen ]; do sleep 0.05; done; exec nc local:/run/screen";
 /// How long a size has to last for it to be asked for, so as not to do it all the time while
 /// somebody drags a side of the window.
 const CALM: Duration = Duration::from_millis(150);
@@ -90,7 +92,7 @@ impl Picture {
             }
             News::TakesSizes(number) => self.number = Some(number),
             News::Text(text) => self.copied = Some(text),
-            News::Whole => {}
+            News::Whole | News::TakesAllLetters | News::OffersText | News::AsksForText => {}
         }
     }
 
@@ -110,12 +112,23 @@ impl Picture {
     }
 }
 
+/// The text that the programs may paste. They only get what somebody has pasted there, not all that is
+/// copied in the computer.
+#[derive(Default)]
+struct Pasted {
+    /// Whether the server asks for it, and takes all letters.
+    is_asked: bool,
+    text: String,
+}
+
 /// The screen of a container.
 pub struct Screen {
     /// The name of its container.
     pub name: String,
     /// Whether to ask the system for its keyboard, or for its way to write with others.
     pub has_keyboard: bool,
+    /// How large its programs believe that it is.
+    scale: f32,
     picture: Arc<Mutex<Picture>>,
     say: Sender<Vec<u8>>,
     texture: Option<TextureHandle>,
@@ -128,6 +141,8 @@ pub struct Screen {
     /// What the wheel has turned that has not been told: to the right, and up.
     turned: egui::Vec2,
     _process: Owned,
+    /// Without it the programs can still be seen.
+    _sound: Option<Sound>,
 }
 
 /// The keys that the container believes that are down.
@@ -137,12 +152,19 @@ struct Keys {
     held: HashMap<Key, u32>,
     /// The one that is with [`THIRD`] down.
     third: Option<Key>,
+    pasted: Arc<Mutex<Pasted>>,
+    /// Since when some text has been offered that is to be pasted, and what has happened later.
+    offered: Option<Instant>,
+    later: Vec<Event>,
     /// Since when it is down for a letter that came without a key, as those of a telephone.
     alone: Option<Instant>,
 }
 
 /// How long [`THIRD`] is down for one of those.
 const MOMENT: Duration = Duration::from_millis(60);
+/// How long programs have to know that there is text before they are told to paste it. Those of Wine
+/// know it by another one.
+const NOTICE: Duration = Duration::from_millis(200);
 
 impl Keys {
     /// Has only these ones of Ctrl, Shift and Alt down.
@@ -217,6 +239,15 @@ impl Keys {
 
     /// What all that has happened with the keys is for X.
     fn hear(&mut self, events: &[Event], out: &mut Vec<u8>) {
+        self.later.extend_from_slice(events);
+        if let Some(since) = self.offered {
+            if since.elapsed() < NOTICE {
+                return;
+            }
+            self.offered = None;
+            self.with_control('v', out);
+        }
+        let events = std::mem::take(&mut self.later);
         let mut events = events.iter().peekable();
         while let Some(event) = events.next() {
             match event {
@@ -257,6 +288,15 @@ impl Keys {
                 Event::Cut => self.with_control('x', out),
                 Event::Paste(text) => {
                     // The programs know of what the computer has copied only now.
+                    let mut pasted = lock(&self.pasted);
+                    if pasted.is_asked {
+                        pasted.text.clone_from(text);
+                        out.extend(rfb::offer_text());
+                        self.offered = Some(Instant::now());
+                        self.later = events.cloned().collect();
+                        return;
+                    }
+                    drop(pasted);
                     out.extend(rfb::text(text));
                     self.with_control('v', out);
                 }
@@ -274,6 +314,8 @@ impl Keys {
 
     /// None is down any more.
     fn let_go(&mut self, out: &mut Vec<u8>) {
+        self.offered = None;
+        self.later.clear();
         self.settle(Duration::ZERO, out);
         for (_, number) in self.held.drain() {
             out.extend(rfb::key(number, false));
@@ -319,15 +361,15 @@ fn number(key: Key) -> Option<u32> {
     })
 }
 
-fn lock(picture: &Mutex<Picture>) -> MutexGuard<'_, Picture> {
-    picture.lock().unwrap_or_else(PoisonError::into_inner)
+fn lock<T>(what: &Mutex<T>) -> MutexGuard<'_, T> {
+    what.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Brings what the container shows, until it ends.
 fn follow(
     from: impl io::Read,
     mut to: impl Write + Send + 'static,
-    picture: &Mutex<Picture>,
+    (picture, pasted): (&Mutex<Picture>, &Mutex<Pasted>),
     said: Receiver<Vec<u8>>,
     say: &Sender<Vec<u8>>,
     context: &Context,
@@ -350,6 +392,16 @@ fn follow(
                 context.request_repaint();
                 let _ = say.send(rfb::ask_for(reader.size(), true));
             }
+            News::TakesAllLetters => {
+                lock(pasted).is_asked = true;
+                let _ = say.send(rfb::take_all_letters());
+            }
+            News::OffersText => {
+                let _ = say.send(rfb::ask_for_text());
+            }
+            News::AsksForText => {
+                let _ = say.send(rfb::give_text(&lock(pasted).text));
+            }
             News::Text(_) => {
                 lock(picture).hear(news);
                 context.request_repaint();
@@ -362,7 +414,7 @@ fn follow(
 impl Screen {
     /// The one of the container `name`.
     pub fn new(name: String, context: &Context) -> io::Result<Self> {
-        let words = ["exec", "-i", &name, "nc", SOCKET].map(String::from);
+        let words = ["exec", "-i", &name, "sh", "-c", LOOK].map(String::from);
         let mut child = client::silobox(&words)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -371,31 +423,47 @@ impl Screen {
         let (Some(from), Some(to)) = (child.stdout.take(), child.stdin.take()) else {
             return Err(io::ErrorKind::BrokenPipe.into());
         };
+        let sound = Sound::new(&name).ok();
         let (say, said) = mpsc::channel();
         let picture = Arc::new(Mutex::new(Picture::default()));
+        let keys = Keys::default();
+        let pasted = keys.pasted.clone();
         let (for_it, answer, context) = (picture.clone(), say.clone(), context.clone());
         thread::spawn(move || {
-            let result = follow(from, BufWriter::new(to), &for_it, said, &answer, &context);
-            let why = result.err().filter(|e| {
+            let result = follow(
+                from,
+                BufWriter::new(to),
+                (&for_it, &pasted),
+                said,
+                &answer,
+                &context,
+            );
+            let is_start = lock(&for_it).size == [0, 0];
+            let why = result.err().and_then(|e| match e.kind() {
                 // The end of the container is not a mistake.
-                let is_start = lock(&for_it).size == [0, 0];
-                is_start || e.kind() != io::ErrorKind::UnexpectedEof
+                io::ErrorKind::UnexpectedEof if is_start => {
+                    Some("the program has ended before it had a screen".to_owned())
+                }
+                io::ErrorKind::UnexpectedEof => None,
+                _ => Some(e.to_string()),
             });
-            lock(&for_it).ended = Some(why.map(|e| e.to_string()));
+            lock(&for_it).ended = Some(why);
             context.request_repaint();
         });
         Ok(Self {
             name,
             has_keyboard: cfg!(not(target_os = "android")),
+            scale: client::scale(),
             picture,
             say,
             texture: None,
             wanted: ((0, 0), Instant::now(), true),
-            keys: Keys::default(),
+            keys,
             buttons: 0,
             place: (0, 0),
             turned: egui::Vec2::ZERO,
             _process: Owned::new(child),
+            _sound: sound,
         })
     }
 
@@ -418,7 +486,7 @@ impl Screen {
     fn draw(&mut self, context: &Context) {
         let mut picture = lock(&self.picture);
         if let Some(text) = picture.copied.take() {
-            context.copy_text(text);
+            client::copy(context, text);
         }
         let Some(part) = picture.changed.take() else {
             return;
@@ -434,13 +502,22 @@ impl Screen {
         }
     }
 
+    /// How many of its points there are for one of the window. As many as the computer has, for
+    /// letters to be sharp, but no more than what programs know: they would be too small.
+    fn fine(&self, context: &Context) -> f32 {
+        context.pixels_per_point().min(self.scale)
+    }
+
     /// Asks for the size that there is room for, once it stays.
     fn fit(&mut self, room: egui::Vec2, context: &Context) {
         // Programs with windows do not count on less than this. Where there is less room, as in a
         // telephone, it is seen smaller.
         const LEAST: f32 = 720.0;
-        let room = room * (LEAST / room.x.max(1.0)).max(1.0);
-        let size = (room.x.max(64.0) as u16, room.y.max(64.0) as u16);
+        let room = room * self.fine(context);
+        let room = room * (LEAST * self.scale / room.x.max(1.0)).max(1.0);
+        // A point that is only there in part is not one.
+        let size = (room.x.max(64.0) + 0.01, room.y.max(64.0) + 0.01);
+        let size = (size.0 as u16, size.1 as u16);
         if size != self.wanted.0 {
             self.wanted = (size, Instant::now(), false);
         }
@@ -474,8 +551,11 @@ impl Screen {
         };
         // As large as it is, or less if it has not the size of the window yet.
         let size = texture.resolution_vec2();
-        let scale = (room.x / size.x).min(room.y / size.y).min(1.0);
-        let shown = Rect::from_min_size(rect.min, size * scale);
+        let most = 1.0 / self.fine(ui.ctx());
+        let scale = (room.x / size.x).min(room.y / size.y).min(most);
+        // Each of its points over one of the computer.
+        let start = rect.min.round_to_pixels(ui.ctx().pixels_per_point());
+        let shown = Rect::from_min_size(start, size * scale);
         let whole = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
         ui.painter()
             .image(texture.id(), shown, whole, Color32::WHITE);
@@ -503,6 +583,9 @@ impl Screen {
             self.keys.hear(&events, &mut out);
             if self.keys.settle(MOMENT, &mut out) {
                 ui.request_repaint_after(MOMENT);
+            }
+            if self.keys.offered.is_some() {
+                ui.request_repaint_after(NOTICE);
             }
             if self.has_keyboard {
                 // So the one of a telephone comes out.
