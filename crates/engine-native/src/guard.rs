@@ -1,7 +1,7 @@
 //! Looks after the container of this process: starts its programs, carries what they read and write,
 //! and knows what they use.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{self, PipeReader, PipeWriter, Read, Write};
 use std::net::Ipv4Addr;
@@ -14,10 +14,10 @@ use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use silobox_common::{FILES, ProcessInfo, Program, Streams, Usage, WORK};
+use silobox_common::{FILES, ProcessInfo, Program, Streams, Usage, UsbDevice, UsbNews, WORK};
 
 use crate::groups::Group;
-use crate::wire::{Order, Reply, Start, receive, send};
+use crate::wire::{Order, Plug, Reply, Start, receive, send};
 use crate::{WORKER, gpu, inside, net, plain, sys};
 
 /// The files of a container, before it starts.
@@ -91,6 +91,8 @@ struct Running {
     address: Ipv4Addr,
     /// Whether its image is for 32 bits.
     narrow: bool,
+    /// The files of its devices of USB, and what Linux told of them.
+    usb: Mutex<(BTreeSet<String>, Vec<UsbNews>)>,
     /// What it was started with, if it has no namespaces.
     plain: Option<Start>,
 }
@@ -222,7 +224,7 @@ fn translator(order: &Order) -> Result<Option<OwnedFd>, String> {
         Order::Start(start) if start.guest.is_none() => &start.program,
         Order::Join(_, program) => program,
         // There it is what loads them that knows.
-        Order::Start(_) | Order::Enter(_) => return Ok(None),
+        Order::Start(_) | Order::Enter(_) | Order::Plug(_) => return Ok(None),
     };
     // To try it, or to measure it, where there is no need of it.
     let is_asked = std::env::var_os("SILOBOX_TRANSLATE").is_some();
@@ -522,6 +524,50 @@ pub fn set_hosts(name: &str, more: &[(String, String)]) -> Result<(), String> {
         file.set_len(text.len() as u64)
     };
     write().map_err(|e: io::Error| e.to_string())
+}
+
+fn all_of(all: &[UsbDevice]) -> (BTreeSet<String>, Vec<UsbNews>) {
+    let nodes = all.iter().flat_map(|d| d.nodes.clone()).collect();
+    (nodes, all.iter().flat_map(UsbDevice::news).collect())
+}
+
+/// The devices of USB that the container has from now on, and no others.
+pub fn set_usb(all: Vec<UsbDevice>) -> Result<(), String> {
+    let running = running()?;
+    if running.plain.is_some() {
+        // It sees the ones of the computer, but in Android.
+        let own = running.changes.join("own");
+        if crate::usb::places(&own).next().is_some() {
+            return crate::usb::put(&own, &all).map_err(|e| e.to_string());
+        }
+        return Ok(());
+    }
+    let mut known = hold(&running.usb);
+    let now = all_of(&all);
+    let old = std::mem::replace(&mut *known, now);
+    // Programs take the drivers away from a device, and then only some of its files go.
+    let is_told = |all: &[UsbNews], one: &UsbNews| all.iter().any(|n| n.path == one.path);
+    let gone = old.1.iter().rev().filter(|n| !is_told(&known.1, n));
+    let come = known.1.iter().filter(|n| !is_told(&old.1, n));
+    let plug = Plug {
+        first: running.first,
+        put: known.0.difference(&old.0).cloned().collect(),
+        take: old.0.difference(&known.0).cloned().collect(),
+        news: gone
+            .map(|n| (false, n.clone()))
+            .chain(come.map(|n| (true, n.clone())))
+            .collect(),
+    };
+    if plug.put.is_empty() && plug.take.is_empty() && plug.news.is_empty() {
+        return Ok(());
+    }
+    let nobody = Streams {
+        input: None,
+        output: Box::new(io::sink()),
+        errors: Box::new(io::sink()),
+    };
+    let order = Order::Plug(Box::new(plug));
+    Coming::new(&order, false, nobody)?.ready().map(drop)
 }
 
 /// Tells the container that another one is going to use its volumes. Here all of them have the
@@ -873,6 +919,7 @@ pub fn run(
             made,
             address,
             narrow: program.narrow,
+            usb: Mutex::new(all_of(&program.usb)),
             plain,
         };
         let copy = terminal.as_ref().map(OwnedFd::try_clone).transpose();

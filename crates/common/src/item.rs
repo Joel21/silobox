@@ -3,7 +3,7 @@
 use std::io::Read;
 
 /// Devices that every container has.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Device {
     /// Nothing to read, and takes everything.
     Null,
@@ -21,6 +21,14 @@ pub enum Device {
     Multiplexer,
     /// Tells that there are graphics cards: they are used in another way.
     Graphics,
+    /// A device of USB, by its bus and its number there.
+    Usb(u8, u8),
+    /// The reports of one: `/dev/hidraw`.
+    Reports(u32),
+    /// A serial port of USB: whether it is as the ones of the modems, and its number.
+    Serial(bool, u32),
+    /// Another serial port.
+    Port(u32),
 }
 
 impl Device {
@@ -46,6 +54,14 @@ impl Device {
             Self::Control => (5, 0),
             Self::Multiplexer => (5, 2),
             Self::Graphics => (10, 125),
+            Self::Usb(bus, address) => {
+                let before = u32::from(bus.saturating_sub(1)) * 128;
+                (189, before + u32::from(address.saturating_sub(1)))
+            }
+            Self::Reports(number) => (241, number),
+            Self::Serial(true, number) => (166, number),
+            Self::Serial(false, number) => (188, number),
+            Self::Port(number) => (4, 64 + number),
         }
     }
 

@@ -9,9 +9,12 @@ mod file;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod folder;
 mod image;
+#[cfg(target_os = "macos")]
+pub mod iokit;
 mod item;
 mod program;
 mod text;
+mod usb;
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 use file as store;
@@ -28,12 +31,13 @@ pub use extra::{Extra, MOUNTS, limit, rights};
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 pub use file::{MAP_FROM, list, read_list};
 #[cfg(any(target_os = "linux", target_os = "android"))]
-pub use folder::{FILES, WORK, close, copy, flatten, lay, open_in, reopen};
+pub use folder::{FILES, TAG, WORK, close, copy, flatten, lay, open_in, reopen};
 pub use image::{Change, Image, Kind as ImageKind, Layer, Tag, unpack};
 pub use item::{Device, Item, Piece};
 pub use program::{Folder, ProcessInfo, Program, Streams, Usage};
 pub use store::{Pack, Part, Writer, discard, is_settled, settle};
 pub use text::{decode, encode};
+pub use usb::{UsbDevice, UsbNews, UsbPart, UsbReports, UsbWanted, UsbWay, split};
 
 /// Makes a folder for a while, that only this user can enter. Others may write where it is, so its
 /// name cannot be known before, and one that is already there is never used.

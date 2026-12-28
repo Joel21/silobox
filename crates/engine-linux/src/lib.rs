@@ -23,6 +23,9 @@ mod data;
 #[cfg_attr(windows, path = "windows/deep.rs")]
 #[cfg_attr(target_os = "macos", path = "mac/deep.rs")]
 mod deep;
+#[cfg(target_os = "macos")]
+#[path = "mac/devices.rs"]
+mod devices;
 #[cfg_attr(windows, path = "windows/disk.rs")]
 #[cfg_attr(target_os = "macos", path = "mac/disk.rs")]
 mod disk;
@@ -86,6 +89,7 @@ mod packets;
 #[cfg_attr(target_os = "macos", path = "mac/pe.rs")]
 mod pe;
 mod pipe;
+mod plug;
 mod poll;
 #[cfg(target_os = "macos")]
 #[path = "mac/ports.rs"]
@@ -99,6 +103,7 @@ mod rewrite;
 #[cfg_attr(windows, path = "windows/screen.rs")]
 #[cfg_attr(target_os = "macos", path = "mac/screen.rs")]
 mod screen;
+mod serial;
 mod shared;
 mod signals;
 mod terminal;
@@ -108,6 +113,7 @@ mod thread;
 mod timers;
 mod tree;
 mod usage;
+mod usb;
 mod users;
 #[cfg_attr(windows, path = "windows/vdso.rs")]
 #[cfg_attr(target_os = "macos", path = "mac/vdso.rs")]
@@ -116,15 +122,16 @@ mod vdso;
 #[cfg_attr(target_os = "macos", path = "mac/vulkan.rs")]
 mod vulkan;
 mod wire;
+mod wires;
 mod worker;
 
 pub use guard::{
-    Setup, Started, capture, copy_changes, exec, pause, processes, resize, run, set_hosts,
+    Setup, Started, capture, copy_changes, exec, pause, processes, resize, run, set_hosts, set_usb,
     share_volumes, signal, stop, usage,
 };
 pub use silobox_common::{
     Change, Extra, Folder, Image, ImageKind, Layer, MOUNTS, ProcessInfo, Program, Streams, Tag,
-    Usage, discard, is_settled, limit, pack, private_folder, rights, settle, unpack,
+    Usage, UsbDevice, discard, is_settled, limit, pack, private_folder, rights, settle, unpack,
 };
 
 pub use worker::worker;

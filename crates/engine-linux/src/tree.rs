@@ -12,7 +12,9 @@ use crate::mounts::Mounted;
 use crate::notify::{self, Watches};
 use crate::pipe::{Common, Pipe, common};
 use crate::proc::Live;
+use crate::serial::Ports;
 use crate::terminal::Terminal;
+use crate::usb::Usb;
 use crate::users::{RUN, User, WRITE};
 pub use silobox_common::Device;
 use silobox_common::{Item, Piece};
@@ -161,6 +163,10 @@ pub struct Tree {
     pub asked: RefCell<Option<Ask>>,
     /// What has been answered to the current call.
     pub answers: Answers,
+    /// The devices of USB.
+    pub usb: Usb,
+    /// The serial ports.
+    pub ports: Ports,
     /// Who watches what.
     pub watches: Watches,
     /// What programs have mounted, and whether root may do it.
@@ -191,6 +197,8 @@ impl Default for Tree {
             lent: Vec::new(),
             asked: RefCell::new(None),
             answers: Answers::default(),
+            usb: Usb::default(),
+            ports: Ports::default(),
             watches: Watches::default(),
             terminals: Vec::new(),
             pts: None,
@@ -305,6 +313,25 @@ impl Tree {
         for id in std::mem::take(entries).into_values() {
             self.empty(id);
             self.forget(id);
+        }
+    }
+
+    /// Takes away what there is at a path, with all that is in it.
+    pub fn prune(&mut self, path: &str) {
+        let Some((directory, name)) = path.rsplit_once('/') else {
+            return;
+        };
+        let Ok(directory) = self.find(ROOT, directory, true) else {
+            return;
+        };
+        let found = self
+            .entries_mut(directory)
+            .ok()
+            .and_then(|all| all.remove(name));
+        if let Some(id) = found {
+            self.empty(id);
+            self.forget(id);
+            self.tell_entry(directory, name, id, notify::DELETE);
         }
     }
 

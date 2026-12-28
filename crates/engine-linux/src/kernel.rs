@@ -55,6 +55,12 @@ pub enum Key {
     Counters(u32),
     /// The same, for messages.
     Messages(u32),
+    /// Something to ask to the devices of USB.
+    Usb,
+    /// The same to the serial ports.
+    Ports,
+    /// What this thread has asked to one.
+    Transfer(u32),
 }
 
 /// What tells others about a process, even when it is not there any more: `pidfd`.
@@ -402,6 +408,7 @@ impl Kernel {
         process.ended = Some(end);
         process.usage.finish();
         let is_leader = process.session == number;
+        let threads: Vec<_> = process.threads.keys().copied().collect();
         for thread in std::mem::take(&mut process.threads).into_values() {
             if thread.event >= SLOTS && !process.borrowed {
                 self.slots[process.slot].events.push(thread.event);
@@ -419,6 +426,9 @@ impl Kernel {
         let mut released = std::mem::take(&mut process.files.released);
         if process.files.has_locks {
             released.push((Owner::Process(number), None));
+        }
+        for thread in threads {
+            keys.extend(self.tree.usb.gives_up(thread));
         }
         let parent = process.parent;
         keys.extend([Key::Child(parent), Key::Released(number)]);

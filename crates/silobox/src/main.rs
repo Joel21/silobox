@@ -36,6 +36,8 @@ mod startup;
 mod template;
 mod ui;
 mod unzip;
+mod update;
+mod usb;
 mod watch;
 
 use std::process::ExitCode;
@@ -133,9 +135,14 @@ Other:
   watch    Print how everything is, a line of JSON each second; --once, only one
   events   Tell what happens to containers, images and volumes; --since, --until,
            --filter event=start, --format
+  usb      List the devices of USB, for the --usb of run, and what containers get
+           of each; -q; --format json. usb take DEVICE has the drivers of Windows
+           or macOS leave one, for containers to have all of it; give, the opposite
   info     Print how many images, containers and volumes there are, and where
   doctor   Check whether this computer can run containers; changes nothing
   version  Print the version
+  update   Put the newest version of silobox in the place of this one; --check,
+           only tell which it is and what it brings; --pre, also those to try
   help     Print this, or the options of `run`, `exec`, `build`
            or `compose`
 
@@ -188,6 +195,9 @@ with the same exit code.
   -m, --memory SIZE    The most memory it may use, such as 512m or 2g
   --cpus NUMBER        The most processors it may use, such as 1.5
   --gpus all           Share the graphics cards; or only some, as device=0
+  --usb DEVICE         Give it a device of USB: all of them, a kind (0403:6001, and
+                       :SERIAL for only one) or what is in a place (1-4), as
+                       `silobox usb` tells. It can be plugged in later
   --restart POLICY     When its program ends: no (default), always, on-failure,
                        or on-failure:TIMES
   --stop-signal NAME   The signal that asks its program to end (Linux)
@@ -556,6 +566,8 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
             let home = Home::having_image(&name.parse()?)?;
             more::history(&home, name, options.has("--no-trunc"))?;
         }
+        "update" => update::update(rest)?,
+        "usb" => usb::usb(rest)?,
         "info" => {
             Options::parse(rest, &[], &[])?.names(0..=0)?;
             more::info()?;
