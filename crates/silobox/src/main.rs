@@ -22,9 +22,11 @@ mod describe;
 mod distro;
 mod dockerfile;
 mod events;
+mod given;
 mod gzip;
 mod hardware;
 mod home;
+mod lan;
 mod linux;
 mod log;
 mod manage;
@@ -41,10 +43,12 @@ mod scan;
 mod screen;
 mod startup;
 mod template;
+mod trust;
 mod ui;
 mod unzip;
 mod update;
 mod usb;
+mod volumes;
 mod watch;
 
 use std::process::ExitCode;
@@ -127,6 +131,10 @@ Images and volumes:
   login    Sign in to a registry: login [-u USER] [REGISTRY]; it asks for the
            password, or reads it from its input
   logout   Forget the password of a registry
+  trust    Only take images that somebody has signed with cosign: add PREFIX --key FILE, ls,
+           or rm PREFIX. The prefix is a registry, a folder of it or an image, such as
+           ghcr.io/me, and the file, a public key
+  verify   Tell whether an image is signed, and its digest: verify [--key FILE] IMAGE
   images   List images; -q, only names; --format '{{.Repository}}', only that
   history  Print how an image was made; --no-trunc, with whole lines
   scan     Look for known flaws (CVE) in the packages of an image; it tells osv.dev their names
@@ -135,9 +143,13 @@ Images and volumes:
            only what there is, asking nobody; --json
   rmi      Delete images; their files go with the next prune
   volume   ls, create [NAME], inspect NAME..., rm NAME..., or prune: those without
-           a name that no container has; with -a, also those with one
+           a name that no container has; with -a, also those with one. create takes
+           --label NAME=VALUE, and -o type=none -o o=bind -o device=FOLDER for its
+           files to be there; ls, --filter name=PART or label=NAME[=VALUE]
   network  ls, create [--internal] NAME, inspect NAME..., rm NAME..., prune, or
-           connect or disconnect NAME CONTAINER: those of --network NAME
+           connect or disconnect NAME CONTAINER: those of --network NAME. For root in
+           Linux, create -d macvlan, or ipvlan, -o parent=CARD[.VLAN] --subnet A/BITS
+           [--gateway A] [--ip-range A/BITS] NAME is the network of a card
   prune    Delete the files that no image or container uses, and the network if
            there are no containers. First, with --containers, those that have
            ended; with --volumes, the same as volume prune; with -a, the images
@@ -314,9 +326,11 @@ Usage: silobox exec [OPTIONS] CONTAINER COMMAND [ARGUMENT...]
 
 const BUILD_USAGE: &str = "\
 Usage: silobox build -t NAME [OPTIONS] FOLDER
+       silobox build -t NAME [OPTIONS] - < DOCKERFILE_OR_ARCHIVE
 
   -t NAME                 Name of the image
-  -f FILE                 The Dockerfile, if it is not FOLDER\\Dockerfile
+  -f FILE                 The Dockerfile, if it is not FOLDER\\Dockerfile, or
+                          - to read it from the input
   -q                      Print only the name of the image, unless it fails
   --build-arg NAME=VALUE  Set a variable declared with ARG; may be repeated
   --target STAGE          Build only up to this stage
@@ -350,7 +364,7 @@ Services find each other by name. What the file asks for and silobox cannot do i
 refused, or reported and left out.";
 
 fn main() -> ExitCode {
-    if let Err(error) = silobox_engine_linux::prepare() {
+    if let Err(error) = silobox_engine_linux::prepare(lan::is_used()) {
         eprintln!("silobox: {error}");
         return ExitCode::from(125);
     }
@@ -743,10 +757,11 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
             }
         }
         "build" => {
-            let build = parse_build(rest)?;
+            let mut build = parse_build(rest)?;
             let name = if build.quiet {
                 build_quietly(rest)?
             } else {
+                let _given = given::Given::take(&mut build, std::io::stdin())?;
                 Home::build_image(&build)?
             };
             print_line(&name);
@@ -764,6 +779,8 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
                 Home::having_image(&name.parse()?)?.remove_image(name)
             })?;
         }
+        "trust" => trust::trust(rest)?,
+        "verify" => trust::verify(rest)?,
         "volume" => resources::volume(rest)?,
         "network" => resources::network(rest)?,
         "events" => {
@@ -912,7 +929,11 @@ fn build_quietly(rest: &[String]) -> Result<String, Failure> {
         .iter()
         .filter(|word| *word != "-q" && *word != "--quiet");
     let mut child = std::process::Command::new(std::env::current_exe()?);
-    let done = child.arg("build").args(rest).output()?;
+    let done = child
+        .arg("build")
+        .args(rest)
+        .stdin(std::process::Stdio::inherit())
+        .output()?;
     if !done.status.success() {
         use std::io::Write as _;
         std::io::stderr().write_all(&done.stdout)?;

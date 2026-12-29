@@ -7,10 +7,11 @@ use serde_json::Value;
 use crate::arguments::{Options, UsageError};
 use crate::container::new_id;
 use crate::home::Home;
+use crate::lan::{self, Card, Said};
 use crate::manage::print_line;
 use crate::networks::{Definition, shown};
 use crate::template::Template;
-use crate::{Failure, describe, each};
+use crate::{Failure, describe, each, volumes};
 
 /// Does what follows `volume`.
 pub fn volume(rest: &[String]) -> Result<(), Failure> {
@@ -24,7 +25,25 @@ pub fn volume(rest: &[String]) -> Result<(), Failure> {
         });
     }
     let flags = ["-q", "--quiet", "-f", "--force", "-a", "--all"];
-    let options = Options::parse(rest, &flags, &[])?;
+    let values = ["-d", "--driver", "-o", "--opt", "--label", "--filter"];
+    let options = Options::parse(rest, &flags, &values)?;
+    let driver = options.value("-d").or(options.value("--driver"));
+    if let Some(driver) = driver.filter(|d| *d != "local") {
+        return Err(UsageError(format!("--driver {driver}: there is only `local`")).into());
+    }
+    let mut wanted = volumes::Definition::default();
+    if options.has_value(&["-o", "--opt"]) {
+        let all = options.all("-o").iter().chain(options.all("--opt"));
+        let pairs = all.map(|text| match text.split_once('=') {
+            Some((name, value)) => Ok((name.to_owned(), value.to_owned())),
+            None => Err(UsageError(format!("not NAME=VALUE: {text}"))),
+        });
+        wanted = volumes::Definition::with_options(&pairs.collect::<Result<_, _>>()?)?;
+    }
+    for text in options.all("--label") {
+        let (name, value) = text.split_once('=').unwrap_or((text, ""));
+        wanted.labels.insert(name.into(), value.into());
+    }
     let homes = Home::all()?;
     let owner = |name: &str| {
         let has = |home: &&Home| home.existing_volume(name).is_ok();
@@ -34,17 +53,19 @@ pub fn volume(rest: &[String]) -> Result<(), Failure> {
         [list] if list == "ls" || list == "list" => {
             for home in &homes {
                 for name in home.volumes()? {
-                    print_line(&name);
+                    if is_wanted(home, &name, options.all("--filter"))? {
+                        print_line(&name);
+                    }
                 }
             }
         }
         [create] if create == "create" => {
             let name = new_id();
-            homes[0].volume(&name)?;
+            homes[0].define_volume(&name, &wanted)?;
             print_line(&name);
         }
         [create, name] if create == "create" => {
-            homes[0].volume(name)?;
+            homes[0].define_volume(name, &wanted)?;
             print_line(name);
         }
         [remove, names @ ..] if (remove == "rm" || remove == "remove") && !names.is_empty() => {
@@ -64,6 +85,30 @@ pub fn volume(rest: &[String]) -> Result<(), Failure> {
     Ok(())
 }
 
+/// Whether a volume is as all the filters say: `name=PART` or `label=NAME[=VALUE]`.
+fn is_wanted(home: &Home, name: &str, filters: &[String]) -> Result<bool, Failure> {
+    for filter in filters {
+        let is_so = match filter.split_once('=') {
+            Some(("name", part)) => name.contains(part),
+            Some(("label", text)) => {
+                let labels = home.volume_settings(name)?.labels;
+                match text.split_once('=') {
+                    Some((label, value)) => labels.get(label).is_some_and(|v| v == value),
+                    None => labels.contains_key(text),
+                }
+            }
+            _ => {
+                let why = format!("volumes have no filter {filter}: only name= and label=");
+                return Err(UsageError(why).into());
+            }
+        };
+        if !is_so {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Does what follows `network`.
 pub fn network(rest: &[String]) -> Result<(), Failure> {
     let homes = Home::all()?;
@@ -73,11 +118,45 @@ pub fn network(rest: &[String]) -> Result<(), Failure> {
         return inspect(names, |name| describe::network(&homes, name));
     }
     let flags = ["-q", "--quiet", "-f", "--force", "--internal"];
-    let values = ["-d", "--driver", "--alias", "--network-alias"];
-    let options = Options::parse(rest, &flags, &values)?;
+    let values = [
+        "-d",
+        "--driver",
+        "--alias",
+        "--network-alias",
+        "-o",
+        "--opt",
+    ];
+    let ranges = ["--subnet", "--gateway", "--ip-range"];
+    let options = Options::parse(rest, &flags, &[&values[..], &ranges].concat())?;
     let driver = options.value("-d").or(options.value("--driver"));
-    if let Some(driver) = driver.filter(|d| !matches!(*d, "nat" | "bridge")) {
-        let why = format!("--driver {driver}: silobox has only its own network, which is `bridge`");
+    let mut card = None;
+    if let Some(driver) = driver.filter(|d| matches!(*d, "macvlan" | "ipvlan")) {
+        let mut said = Said {
+            driver,
+            subnet: options.value("--subnet"),
+            gateway: options.value("--gateway"),
+            range: options.value("--ip-range"),
+            ..Said::default()
+        };
+        for option in options.all("-o").iter().chain(options.all("--opt")) {
+            let (name, value) = option.split_once('=').unwrap_or((option, ""));
+            said.options.insert(name.into(), value.into());
+        }
+        if options.has("--internal") {
+            let why = "the network of a card is as open as the card is";
+            return Err(UsageError(format!("--internal: {why}")).into());
+        }
+        card = Some(Card::read(&said)?);
+        if let Some(why) = lan::refusal() {
+            return Err(why.into());
+        }
+    } else if let Some(range) = ranges.iter().find(|r| options.value(r).is_some()) {
+        let why = "the addresses of all the networks are of 172.30.0.0/24, and what separates them is not \
+            the address: run --ip chooses one";
+        return Err(UsageError(format!("{range}: {why}")).into());
+    }
+    if let Some(driver) = driver.filter(|d| card.is_none() && !matches!(*d, "nat" | "bridge")) {
+        let why = format!("--driver {driver}: only bridge, macvlan and ipvlan are known");
         return Err(UsageError(why).into());
     }
     let force = options.has("-f") || options.has("--force");
@@ -116,8 +195,9 @@ pub fn network(rest: &[String]) -> Result<(), Failure> {
                 return Err(format!("there is already a network called {name}").into());
             }
             let internal = options.has("--internal");
+            let wanted = Definition { internal, card };
             for home in &homes {
-                home.define_network(name, Definition { internal })?;
+                home.define_network(name, &wanted)?;
             }
             print_line(name);
         }

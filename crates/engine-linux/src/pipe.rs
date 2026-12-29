@@ -29,6 +29,16 @@ pub fn key<T>(of: &Common<T>) -> Key {
     Key::Pipe(Rc::as_ptr(of).cast::<()>() as usize)
 }
 
+/// The same, for who only writes there.
+pub fn room<T>(of: &Common<T>) -> Key {
+    Key::Room(Rc::as_ptr(of).cast::<()>() as usize)
+}
+
+/// The same, to tell that there is more to read.
+pub fn data<T>(of: &Common<T>) -> Key {
+    Key::Data(Rc::as_ptr(of).cast::<()>() as usize)
+}
+
 /// Address of a socket.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum Address {
@@ -236,6 +246,21 @@ impl Pipe {
         }
         let left = self.limit.saturating_sub(self.data.len());
         size.min(left.max(TOGETHER))
+    }
+
+    /// Whether all of these bytes go in without waiting, and nobody but who reads has to know.
+    pub fn has_room(&self, size: u64) -> bool {
+        let left = self.limit.saturating_sub(self.data.len()) as u64;
+        self.readers > 0 && size <= left && self.bridges == [None; 2]
+    }
+
+    /// Whether there are bytes, and nothing else, and nobody but who writes has to know that some
+    /// come out.
+    pub fn is_quick(&self) -> bool {
+        !self.data.is_empty()
+            && self.packets.is_none()
+            && self.rights.is_empty()
+            && self.bridges == [None; 2]
     }
 
     /// The size of a pipe.

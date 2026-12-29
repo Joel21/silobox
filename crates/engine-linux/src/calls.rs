@@ -18,7 +18,7 @@ use crate::locks::Locks;
 use crate::memory::{Memory, PAGE, Rights};
 use crate::net::Net;
 use crate::pipe::{Common, Pipe, common};
-use crate::poll::{List, Timer};
+use crate::poll::{Interests, List, Timer};
 use crate::processes::{self, me};
 use crate::queues::Queues;
 use crate::rewrite::Codes;
@@ -29,7 +29,7 @@ use crate::thread::Block;
 use crate::tree::{Device, Id, Kind, Limits, Node, ROOT, Tree, now};
 use crate::usage::Usage;
 use crate::users::{RUN, User, WRITE};
-use crate::{Answer, frame, gpu, notify, signals, trace, vulkan};
+use crate::{Answer, frame, gpu, notify, quick, signals, trace, vulkan};
 
 /// The last thing that Linux may let a program do without being root.
 const LAST_CAPABILITY: u64 = 40;
@@ -144,7 +144,10 @@ pub unsafe extern "C" fn serve(block: *mut Block) {
         }
         let answer = match is_narrow {
             true => frame::narrow_answer(block, number, a),
-            false => answer(block, number, a),
+            false => match quick::serve(number, a) {
+                Some(answer) => answer,
+                None => answer(block, number, a),
+            },
         };
         #[cfg(windows)]
         let answer = match answer {
@@ -241,6 +244,8 @@ pub fn ask(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
     answer(block, number, a)
 }
 
+// Apart, for what it needs in the stack not to be a cost for the quick ones.
+#[inline(never)]
 fn answer(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
     if number == 9 && is_for_later(&a) {
         processes::be_watched();
@@ -362,6 +367,7 @@ fn answer(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
                     segments: &mut k.segments,
                     counters: &mut k.counters,
                     queues: &mut k.queues,
+                    lists: &mut k.lists,
                     codes: &mut k.codes,
                     signals: &mut process.signals,
                     mask: &mut thread.mask,
@@ -772,6 +778,8 @@ pub struct Call<'a> {
     pub counters: &'a mut Counters,
     /// Messages by name.
     pub queues: &'a mut Queues,
+    /// Which lists of open files depend on what.
+    pub lists: &'a mut Interests,
     codes: &'a mut Codes,
     /// What it does with signals.
     pub signals: &'a mut Signals,
@@ -1402,6 +1410,7 @@ impl Call<'_> {
         let Kind::File(contents) = &mut self.tree.node_mut(id).kind else {
             return Err(Errno::NODEV);
         };
+        contents.be_for_programs()?;
         // Libraries ask for more than there is in the file, for what they put after it.
         if let Some(pages) = contents.pages().filter(|p| p.is_fixed())
             && let Some(left) = pages.room().checked_sub(offset)

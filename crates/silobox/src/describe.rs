@@ -208,15 +208,18 @@ pub fn image_row(os: Os, stored: &Stored) -> Value {
 /// Everything about a volume.
 pub fn volume(home: &Home, name: &str) -> Result<Value, Failure> {
     let path = home.existing_volume(name)?;
-    let made = path.metadata()?.created()?;
+    let settings = home.volume_settings(name)?;
+    let facts = path.metadata()?;
+    // Not all systems keep when something was made.
+    let made = facts.created().or_else(|_| facts.modified())?;
     let made = made.duration_since(std::time::UNIX_EPOCH);
     Ok(json!({
         "Name": name,
         "Driver": "local",
-        "Mountpoint": path,
+        "Mountpoint": settings.device.as_ref().unwrap_or(&path),
         "CreatedAt": utc(made.map_or(0, |d| d.as_millis() as u64)),
-        "Labels": {},
-        "Options": {},
+        "Labels": settings.labels,
+        "Options": settings.options(),
         "Scope": "local",
     }))
 }
@@ -226,10 +229,12 @@ pub fn network(homes: &[Home], name: &str) -> Result<Value, Failure> {
     let mut containers = json!({});
     let mut is_there = matches!(name, DEFAULT | "none");
     let mut is_internal = false;
+    let mut card = None;
     for home in homes {
         if let Some(definition) = home.network(name)? {
             is_there = true;
             is_internal |= definition.internal;
+            card = card.or(definition.card);
         }
         for record in home.records()? {
             let is_in = match name {
@@ -251,13 +256,29 @@ pub fn network(homes: &[Home], name: &str) -> Result<Value, Failure> {
     if !is_there {
         return Err(format!("no such network: {name}").into());
     }
-    Ok(json!({
+    let mut all = json!({
         "Name": name,
         "Driver": if name == "none" { "null" } else { "nat" },
         "Scope": "local",
         "Internal": is_internal,
         "Containers": containers,
-    }))
+    });
+    if let Some(card) = card {
+        let lan = card.lan;
+        let vlan = lan.vlan.map_or(String::new(), |v| format!(".{v}"));
+        all["Driver"] = json!(if lan.shares_address {
+            "ipvlan"
+        } else {
+            "macvlan"
+        });
+        all["Options"] = json!({"parent": format!("{}{vlan}", lan.parent)});
+        all["IPAM"] = json!({"Config": [{
+            "Subnet": format!("{}/{}", card.subnet, lan.bits),
+            "IPRange": format!("{}/{}", card.range.0, card.range.1),
+            "Gateway": lan.gateway,
+        }]});
+    }
+    Ok(all)
 }
 
 /// Everything about an image.

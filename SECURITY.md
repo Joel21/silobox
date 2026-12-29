@@ -33,6 +33,10 @@ last version gets corrections.
   for each network. On Windows and macOS silobox does, in the process that serves the calls of the container, so somebody who took over that
   process could get around it; on macOS an internal one is also denied the internet by the system. It does not hold for the networks of
   Windows images, without namespaces (an internal one does not start there), nor for ports that are published on purpose.
+- A network of a card (`network create -d macvlan` or `ipvlan`, only for root in Linux) puts a container in that network as if it were another
+  computer: all that is there can come to all its ports. The number of a VLAN is put by the computer, so a container cannot send
+  anything to others. A small process, with the rights of root, makes those interfaces and does nothing else; without such
+  networks it is not there.
 - There is no service listening: silobox runs with the rights of who starts it, and only opens the ports asked for with `-p`.
 
 ## What is done about it
@@ -47,6 +51,13 @@ last version gets corrections.
 - Everything that comes from a registry is checked against its SHA-256 digest. Connections use TLS 1.3 when the server
   has it, and agree on keys with X25519 and ML-KEM-768 together, so that what is recorded today cannot be read later with
   a quantum computer. Servers without ML-KEM are still accepted, with X25519 alone.
+- With `silobox trust add PREFIX --key FILE`, nothing of the images whose name starts so is downloaded unless one of those keys has signed
+  them, as cosign does. A signature tells who has made an image, not that it is the last one: who controls the registry can still give an
+  older one with a good signature, and a name with its digest (`image@sha256:...`) stops that too. Images that were already here, and those of `load` and
+  `import`, are not looked at. Signatures without a key of one's own (of Fulcio) are not known.
+- `silobox update` only takes files from GitHub, and checks the hash that it tells. It can also ask for two signatures of each package made
+  outside GitHub, of Ed25519 and of ML-DSA-65, which a quantum computer cannot forge, and refuse it if any of them is not good. That starts with the first
+  version built with a public key in [`release.pub`](crates/oci/src/release.pub), which is empty for now.
 - Passwords of registries are kept by the Credential Manager of Windows, and by the
   keychain in macOS. On Linux they are in a file that only you can read.
 - `cargo deny` looks for known vulnerabilities in the libraries at every change and every week, and the actions of the

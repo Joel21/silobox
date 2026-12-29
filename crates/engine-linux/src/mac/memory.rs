@@ -205,8 +205,28 @@ pub struct Snapshot;
 impl Snapshot {
     /// Nothing.
     #[allow(clippy::unnecessary_wraps, reason = "in other systems it can fail")]
-    pub fn load(&self) -> Result<(), Errno> {
+    pub fn load(&self, _kept: Option<Kept>) -> Result<(), Errno> {
         Ok(())
+    }
+}
+
+/// What is left of a program for the next: nothing here.
+pub enum Kept {}
+
+impl Kept {
+    /// Never.
+    pub fn new(_memory: &mut Memory) -> Option<Self> {
+        None
+    }
+
+    /// There is none.
+    pub fn shape(&self) -> u64 {
+        match *self {}
+    }
+
+    /// There is none.
+    pub fn clear(self) -> Result<(), Errno> {
+        match self {}
     }
 }
 
@@ -539,6 +559,11 @@ impl Memory {
     /// The files of macOS that it has: none, as they are copied.
     pub fn files(&self) -> Vec<(u64, u64)> {
         Vec::new()
+    }
+
+    /// Whether it is worth keeping when its program ends: never.
+    pub fn is_as_born(&self) -> bool {
+        false
     }
 
     /// Whether the process has to be [watched](crate::deep).
@@ -1878,6 +1903,13 @@ impl Memory {
         };
         if end >= TOP {
             return false;
+        }
+        // It is almost always in only one.
+        if let Some((_, region)) = self.regions.range(..=address).next_back()
+            && end <= region.end
+            && address < region.end
+        {
+            return region.rights.0 & 7 != 0 && (!write || region.rights.0 & 2 != 0);
         }
         let mut next = address;
         for (start, region) in self.overlapping(&(address..end.max(address + 1))) {

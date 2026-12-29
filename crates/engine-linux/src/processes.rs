@@ -6,12 +6,14 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
+use crate::elf::Loaded;
 use crate::errno::Errno;
 use crate::folders::{Asking, settle};
 use crate::frame::{ANSWER, PC, SP, State};
 use crate::kernel::{End, Handle, Job, Kernel, Key, News, Process, SUPERVISOR, Thread};
 use crate::looked::Wrong;
-use crate::memory::{Access, Memory, PAGE};
+use crate::memory::{Access, Kept, Memory, PAGE};
 use crate::pipe::common;
 use crate::shared::{self, SLOTS, kernel};
 use crate::signals::{self, CHILD, CONTINUE, Info, Next, Signals};
@@ -271,6 +273,27 @@ fn gives_up(k: &mut Kernel) {
     k.wake(&wakes);
 }
 
+/// Sends the signals that a call has left in the files.
+#[cold]
+fn send_told(k: &mut Kernel) {
+    let sent = me(k, |p| std::mem::take(&mut p.files.signals));
+    for (group, number) in sent {
+        signal_group(k, group, number);
+    }
+    let told = me(k, |p| std::mem::take(&mut p.files.told));
+    for (process, info) in told {
+        explain(k, process, info);
+        signal(k, process, None, info.signal);
+    }
+}
+
+/// To be called at the end of a call that has not had to wait: notes whether there are signals.
+pub fn looked(process: &mut Process) {
+    let stopped = process.stopped.is_some();
+    let (thread, signals, _) = split(process);
+    LOOK.set(stopped || is_wanted(thread, signals));
+}
+
 /// Tries something until it does not have to wait, a signal comes or it is too late.
 pub fn wait(
     mut until: Option<Instant>,
@@ -285,14 +308,10 @@ pub fn wait(
             if answer == Err(Errno::HOST) {
                 return answer;
             }
-            let sent = me(k, |p| std::mem::take(&mut p.files.signals));
-            for (group, number) in sent {
-                signal_group(k, group, number);
-            }
-            let told = me(k, |p| std::mem::take(&mut p.files.told));
-            for (process, info) in told {
-                explain(k, process, info);
-                signal(k, process, None, info.signal);
+            if me(k, |p| {
+                !p.files.signals.is_empty() || !p.files.told.is_empty()
+            }) {
+                send_told(k);
             }
             let (wakes, signals) = me(k, |p| {
                 let stopped = p.stopped.is_some();
@@ -427,18 +446,39 @@ fn copy_between(writes: bool, a: [u64; 6]) -> Answer {
     })
 }
 
-/// A process of the system with nothing to do. There is always one soon.
-fn take_worker() -> Result<usize, Errno> {
+/// A process of the system with nothing to do, better if it has kept what is told. There is always
+/// one soon.
+fn take_worker(kept: Option<u64>) -> Result<usize, Errno> {
+    /// The most to wait for the one that ran the last child, if it is worth it.
+    const PATIENCE: Duration = Duration::from_millis(2);
+    let mut late = false;
     loop {
-        let slot = wait(None, Ok(0), |k| match k.take_idle() {
-            Some(slot) => Ok(slot as u64),
-            None if k.slots.iter().skip(1).all(|s| s.taken) => Err(Errno::AGAIN),
-            None => {
-                set_waits(k, vec![Key::Worker]);
-                Err(Errno::WAIT)
+        let until = (!late).then(|| Instant::now() + PATIENCE);
+        let slot = wait(until, Err(Errno::TIMEDOUT), |k| {
+            // Between `vfork` and `exec`, who asks is the child.
+            let (parent, last) = me(k, |p| (p.borrowed.then_some(p.parent), p.last));
+            let last = match parent {
+                Some(parent) => k.processes.get(&parent).and_then(|p| p.last),
+                None => last,
+            };
+            let last = last.filter(|_| !late);
+            let warm = last.map_or(Ok(None), |last| k.take_warm(last));
+            let found = match warm {
+                Ok(None) => k.take_idle(kept),
+                Ok(found) => found,
+                Err(_) => None,
+            };
+            match found {
+                Some(slot) => Ok(slot as u64),
+                None if k.slots.iter().skip(1).all(|s| s.taken) => Err(Errno::AGAIN),
+                None => {
+                    set_waits(k, vec![Key::Worker]);
+                    Err(Errno::WAIT)
+                }
             }
         });
         match slot {
+            Err(Errno::TIMEDOUT) => late = true,
             // On Linux no signal makes these calls fail. It is dealt with when they end.
             Err(Errno::INTR) => {
                 let is_killed = kernel(|k| {
@@ -564,6 +604,7 @@ pub fn fork(block: &mut Block, number: u64, mut a: [u64; 6]) -> Answer {
             group: p.group,
             session: p.session,
             slot,
+            last: None,
             threads: BTreeMap::from([(
                 child,
                 Thread {
@@ -724,6 +765,7 @@ fn lend(
                 group: p.group,
                 session: p.session,
                 slot: p.slot,
+                last: None,
                 threads: BTreeMap::from([(child, new)]),
                 first: p.first,
                 usage: Usage::default(),
@@ -1048,9 +1090,14 @@ fn resolve(
 }
 
 /// Changes the program of this process. Returns the registers to start with.
-pub fn exec(path: &str, arguments: &[String], environment: &[String]) -> Result<Registers, Errno> {
+pub fn exec(
+    path: &str,
+    arguments: &[String],
+    environment: &[String],
+    kept: &mut Option<Kept>,
+) -> Result<Registers, Errno> {
     let start = settle(|k| {
-        let start = k.retry(|k| exec_in(k, path, arguments, environment));
+        let start = k.retry(|k| exec_in(k, path, arguments, environment, kept));
         k.tree.root = ROOT;
         start
     })?;
@@ -1065,6 +1112,7 @@ fn exec_in(
     path: &str,
     arguments: &[String],
     environment: &[String],
+    kept: &mut Option<Kept>,
 ) -> Result<Registers, Errno> {
     set_user(k);
     let (tree, codes) = (&k.tree, &mut k.codes);
@@ -1076,11 +1124,35 @@ fn exec_in(
     // Mistakes in the file are to be found while the old program is still there.
     elf::check(tree, &path)?;
     // From here on nothing of `/proc` is needed, so this is not going to be done twice.
-    process.memory.clear()?;
+    #[cfg(windows)]
+    let is_traced = split(process).0.traced.is_some();
+    #[cfg(windows)]
+    let known = match is_traced || elf::reads_code(&path) {
+        true => None,
+        false => Loaded::known(tree, &path),
+    };
+    #[cfg(windows)]
+    let placed = match &known {
+        Some(known) => {
+            let done = Loaded::again(&mut codes.loaded, known, &mut process.memory, kept);
+            // There is nothing to go back to.
+            done.inspect_err(|_| process.signals.kill())?
+        }
+        None => None,
+    };
+    #[cfg(not(windows))]
+    let (known, placed) = (None, None);
+    if placed.is_none() {
+        if let Some(kept) = kept.take() {
+            kept.clear()?;
+        }
+        process.memory.clear()?;
+        rewrite::set_traps(&[]);
+    }
     #[cfg(windows)]
     {
         process.memory.code = crate::memory::Changed {
-            is_plain: split(process).0.traced.is_some(),
+            is_plain: is_traced,
             ..Default::default()
         };
     }
@@ -1096,7 +1168,6 @@ fn exec_in(
         process.user.effective.1 = program.group;
     }
     process.user.saved = process.user.effective;
-    rewrite::set_traps(&[]);
     let start = elf::load(
         &mut process.memory,
         codes,
@@ -1105,6 +1176,8 @@ fn exec_in(
         &arguments,
         environment,
         &process.user,
+        known,
+        placed,
     );
     let Ok(start) = start else {
         // There is nothing to go back to.
@@ -1247,7 +1320,7 @@ fn exec_here(
     arguments: &[String],
     environment: &[String],
 ) -> Answer {
-    let registers = exec(path, arguments, environment)?;
+    let registers = exec(path, arguments, environment, &mut None)?;
     block.start(registers);
     block.set_pointer(0);
     crate::thread::set_other_pointer(0);
@@ -1262,15 +1335,20 @@ fn exec_elsewhere(
     arguments: &[String],
     environment: &[String],
 ) -> Answer {
-    settle(|k| {
+    let kept = settle(|k| {
         k.retry(|k| {
             set_user(k);
             let from = me(k, |p| p.files.current);
             let program = resolve(&k.tree, from, path, &mut arguments.to_vec())?;
-            elf::check(&k.tree, &program)
+            elf::check(&k.tree, &program)?;
+            #[cfg(windows)]
+            if let Some(known) = Loaded::known(&k.tree, &program) {
+                return Ok(Loaded::shape(&k.codes.loaded, &known));
+            }
+            Ok(None)
         })
     })?;
-    let slot = take_worker()?;
+    let slot = take_worker(kept)?;
     let guest = is_guest();
     if !guest {
         shared::be_the_last();

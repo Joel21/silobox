@@ -13,16 +13,17 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use serde::{Deserialize, Serialize};
+use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Win32::Foundation::{
     CloseHandle, DuplicateHandle, ERROR_ACCESS_DENIED, GetLastError, HANDLE, HANDLE_FLAG_INHERIT,
-    INVALID_HANDLE_VALUE, SetHandleInformation, WAIT_TIMEOUT,
+    INVALID_HANDLE_VALUE, OBJ_INHERIT, SetHandleInformation, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::System::IO::{CreateIoCompletionPort, PostQueuedCompletionStatus};
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, FILE_MAP_ALL_ACCESS, FILE_MAP_READ, MEM_COMMIT, MEMORY_MAPPED_VIEW_ADDRESS,
     MapViewOfFileEx, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_READWRITE, SEC_RESERVE,
-    UnmapViewOfFile, VirtualAlloc,
+    SECTION_ALL_ACCESS, UnmapViewOfFile, VirtualAlloc,
 };
 use windows_sys::Win32::System::Threading::{
     CreateEventW, GetCurrentProcess, GetProcessId, OpenProcess, PROCESS_SYNCHRONIZE, SetEvent,
@@ -30,7 +31,9 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use super::{EVENTS, READY, SIZE, STEP, begin, is_first, mistake, privately, shared};
-use crate::data::{FILES, STORE_SIZE};
+use crate::data::{FILES, LARGE_FROM, STORE_SIZE};
+use crate::day::Note;
+use crate::kernel::SUPERVISOR;
 
 /// Where the state is.
 pub const BASE: usize = 0x6000_0000_0000;
@@ -47,17 +50,30 @@ pub struct Ground {
     lock_event: HANDLE,
     /// Where the supervisor waits for its connections.
     port: HANDLE,
-    /// The section of the files.
-    pages: HANDLE,
+    /// The sections of the files: for all of them, and for those that are large.
+    pages: [HANDLE; 2],
     events: [HANDLE; EVENTS],
+    /// How each of them is: [`QUIET`], [`TOLD`] or [`SLEEPS`]. Windows only has to know of an event
+    /// if its thread is asleep.
+    states: [AtomicU32; EVENTS],
     /// The layers of the image: their sections, where they are after [`STORE`] and their size.
     layers: [(HANDLE, usize, usize); LAYERS],
     layers_used: usize,
+    /// The time of day.
+    day: Note,
 }
 
 fn ground() -> *mut Ground {
     // SAFETY: only calculates an address.
     unsafe { &raw mut (*shared()).ground }
+}
+
+/// What the container has noted of the time of day. In a process that is of none, nothing.
+pub fn day() -> Option<&'static Note> {
+    // SAFETY: it is there from then on, and what changes in it are atomics.
+    READY
+        .load(Ordering::Acquire)
+        .then(|| unsafe { &(*ground()).day })
 }
 
 /// Gives memory to a part of the state.
@@ -150,14 +166,55 @@ pub fn event(slot: usize) -> HANDLE {
     unsafe { (&raw const (*ground()).events[slot]).read() }
 }
 
-/// Wakes the thread of an event.
-pub fn wake(slot: usize) {
-    // SAFETY: the handle is never closed.
-    unsafe { SetEvent(event(slot)) };
+/// Nobody has told it anything, and its thread does something else.
+const QUIET: u32 = 0;
+/// Its thread has to look again.
+const TOLD: u32 = 1;
+/// Its thread is asleep, or about to be.
+const SLEEPS: u32 = 2;
+
+fn state(slot: usize) -> &'static AtomicU32 {
+    // SAFETY: the memory lasts as long as the process, and this part is only changed as atomics.
+    unsafe { &(*ground()).states[slot] }
 }
 
-/// The section of the files.
-pub fn pages() -> HANDLE {
+/// Wakes the thread of an event.
+pub fn wake(slot: usize) {
+    // Several may wait for that one, if there are no more events.
+    let is_shared = slot == SUPERVISOR;
+    if state(slot).swap(TOLD, Ordering::SeqCst) == SLEEPS || is_shared {
+        // SAFETY: the handle is never closed.
+        unsafe { SetEvent(event(slot)) };
+    }
+}
+
+/// Whether somebody has told something to this thread, which then is over.
+pub fn is_told(slot: usize) -> bool {
+    state(slot).load(Ordering::Relaxed) == TOLD && state(slot).swap(QUIET, Ordering::SeqCst) == TOLD
+}
+
+/// To be called before waiting for the handle of an event. `false` if there is no need to.
+pub fn falls_asleep(slot: usize) -> bool {
+    let state = state(slot);
+    let before = state.compare_exchange(QUIET, SLEEPS, Ordering::SeqCst, Ordering::SeqCst);
+    if before == Err(TOLD) {
+        state.swap(QUIET, Ordering::SeqCst);
+        return false;
+    }
+    true
+}
+
+/// The opposite. If it was told at the last moment, its handle may still say so the next time, and
+/// the thread will look once more than needed.
+pub fn is_awake(slot: usize) {
+    state(slot).swap(QUIET, Ordering::SeqCst);
+}
+
+/// Whether large files have a section of their own.
+pub const HAS_LARGE: bool = true;
+
+/// The sections of the files.
+fn pages() -> [HANDLE; 2] {
     // SAFETY: it does not change after `start`.
     unsafe { (&raw const (*ground()).pages).read() }
 }
@@ -166,7 +223,7 @@ pub fn pages() -> HANDLE {
 pub fn section(offset: u64) -> Option<(HANDLE, u64, u64)> {
     let at = offset as usize;
     if at < STORE_SIZE {
-        return Some((pages(), offset, (STORE_SIZE - at) as u64));
+        return Some((pages()[0], offset, (STORE_SIZE - at) as u64));
     }
     if offset >= FILES {
         let all = files();
@@ -306,18 +363,23 @@ pub fn add_section((section, size): (usize, usize)) -> Result<&'static [u8], Str
 /// each view and as if it was used, all the memory that its tables could take.
 const PIECE: usize = 1 << 30;
 /// Those that this process has: a bit for each.
-static PIECES: [AtomicU64; STORE_SIZE / PIECE / 64] =
-    [const { AtomicU64::new(0) }; STORE_SIZE / PIECE / 64];
+static PIECES: [[AtomicU64; STORE_SIZE / PIECE / 64]; 2] =
+    [const { [const { AtomicU64::new(0) }; STORE_SIZE / PIECE / 64] }; 2];
 
 /// Makes sure that this process has these bytes of the store. Not all may have memory.
 pub fn view_store(bytes: Range<usize>) {
-    for piece in bytes.start / PIECE..bytes.end.div_ceil(PIECE) {
-        let (bits, bit) = (&PIECES[piece / 64], 1 << (piece % 64));
+    let (which, first) = match bytes.start as u64 >= LARGE_FROM {
+        true => (1, LARGE_FROM as usize),
+        false => (0, 0),
+    };
+    for piece in (bytes.start - first) / PIECE..(bytes.end - first).div_ceil(PIECE) {
+        let (bits, bit) = (&PIECES[which][piece / 64], 1 << (piece % 64));
         if bits.load(Ordering::Acquire) & bit != 0 {
             continue;
         }
         let at = piece * PIECE;
-        let done = map(pages(), STORE + at, (at, PIECE), FILE_MAP_ALL_ACCESS);
+        let base = STORE + first + at;
+        let done = map(pages()[which], base, (at, PIECE), FILE_MAP_ALL_ACCESS);
         if done.is_ok() {
             bits.fetch_or(bit, Ordering::Release);
             continue;
@@ -388,7 +450,7 @@ fn inherited() -> SECURITY_ATTRIBUTES {
 pub struct Handles {
     /// The memory with the state.
     pub section: usize,
-    pages: usize,
+    pages: [usize; 2],
     port: usize,
     lock_event: usize,
     events: Vec<usize>,
@@ -432,9 +494,14 @@ impl Handles {
             }
             port as usize
         };
+        // Older versions of Windows do not know the first way.
+        let large = in_large_pages(STORE_SIZE);
         Ok(Self {
             section: sized(SIZE, PAGE_READWRITE)?,
-            pages: sized(STORE_SIZE, PAGE_EXECUTE_READWRITE)?,
+            pages: [
+                sized(STORE_SIZE, PAGE_EXECUTE_READWRITE)?,
+                large.map_or_else(|| sized(STORE_SIZE, PAGE_READWRITE), Ok)?,
+            ],
             port,
             lock_event: make()?,
             events: (0..EVENTS).map(|_| make()).collect::<Result<_, _>>()?,
@@ -443,10 +510,40 @@ impl Handles {
 
     /// All of them.
     pub fn all(&self) -> Vec<HANDLE> {
-        let some = [self.section, self.pages, self.port, self.lock_event];
+        let [pages, large] = self.pages;
+        let some = [self.section, pages, large, self.port, self.lock_event];
         let all = some.iter().chain(&self.events);
         all.map(|&h| h as HANDLE).collect()
     }
+}
+
+windows_link::link!("ntdll.dll" "system" fn NtCreateSection(out: *mut HANDLE, access: u32, attributes: *const OBJECT_ATTRIBUTES, size: *const i64, rights: u32, how: u32, file: HANDLE) -> i32);
+
+/// A section whose memory Windows gives 64 KB at a time, if it can: to write a large file for the
+/// first time takes a third. It needs no rights, unlike with those of 2 MB, but `CreateFileMapping`
+/// does not take it. If programs could be run from there, it would take four times longer instead.
+fn in_large_pages(size: usize) -> Option<usize> {
+    const SEC_64K_PAGES: u32 = 0x8_0000;
+    let attributes = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        // It is for the other processes too.
+        Attributes: OBJ_INHERIT,
+        ..Default::default()
+    };
+    let mut section = null_mut();
+    // SAFETY: the structure is right, and there is no file.
+    let status = unsafe {
+        NtCreateSection(
+            &mut section,
+            SECTION_ALL_ACCESS,
+            &attributes,
+            &(size as i64),
+            PAGE_READWRITE,
+            SEC_RESERVE | SEC_64K_PAGES,
+            null_mut(),
+        )
+    };
+    (status == 0).then_some(section as usize)
 }
 
 /// Makes the state of a new container, in the first of its processes.
@@ -469,10 +566,12 @@ pub fn start(handles: &Handles) -> Result<(), String> {
         begin(Ground {
             lock_event: handles.lock_event as HANDLE,
             port: handles.port as HANDLE,
-            pages: handles.pages as HANDLE,
+            pages: handles.pages.map(|h| h as HANDLE),
             events,
+            states: [const { AtomicU32::new(QUIET) }; EVENTS],
             layers: [(null_mut(), 0, 0); LAYERS],
             layers_used: 0,
+            day: Note::new(),
         });
     }
     Ok(())

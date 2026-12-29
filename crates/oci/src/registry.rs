@@ -9,7 +9,7 @@ use base64::prelude::BASE64_STANDARD;
 use serde::Deserialize;
 use ureq::http::Method;
 
-use crate::{Digest, Error, Image, Manifest, Reference, Store};
+use crate::{Digest, Error, Image, Key, Manifest, Reference, Store};
 
 const ACCEPT: &str = "application/vnd.oci.image.index.v1+json, \
     application/vnd.docker.distribution.manifest.list.v2+json, \
@@ -94,6 +94,8 @@ type SignIn = Box<dyn Fn(&str) -> Option<(String, String)> + Send + Sync>;
 /// Client for the registry protocol.
 pub struct Registry {
     agent: ureq::Agent,
+    /// For those of this computer, that may do without encryption.
+    near: ureq::Agent,
     sign_in: SignIn,
     /// What to send as `Authorization` for each repository.
     tokens: Mutex<HashMap<String, String>>,
@@ -111,15 +113,26 @@ struct Call<'a> {
 
 type Response = ureq::http::Response<ureq::Body>;
 
-/// Downloads a file from any address.
-pub fn download(url: &str) -> Result<impl std::io::Read, Error> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+/// Who asks. If it `is_closed`, nothing goes without encryption, not even if the server sends it to
+/// another place.
+fn agent(is_closed: bool) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        // A 401 carries the address to ask for a token, so it is not an error.
         .http_status_as_error(false)
+        .https_only(is_closed)
         .timeout_connect(Some(Duration::from_secs(15)))
         .timeout_per_read(Some(SILENCE))
+        .timeout_per_write(Some(SILENCE))
         .build()
-        .into();
-    let response = agent.get(url).call().map_err(Box::new)?;
+        .into()
+}
+
+/// Downloads a file from any address. One that starts with encryption stays with it.
+pub fn download(url: &str) -> Result<impl std::io::Read, Error> {
+    let is_closed = url
+        .get(..6)
+        .is_some_and(|s| s.eq_ignore_ascii_case("https:"));
+    let response = agent(is_closed).get(url).call().map_err(Box::new)?;
     Ok(succeed(response, url)?.into_body().into_reader())
 }
 
@@ -127,14 +140,8 @@ impl Registry {
     /// A client that asks `sign_in` for the name and password of a registry.
     pub fn new(sign_in: impl Fn(&str) -> Option<(String, String)> + Send + Sync + 'static) -> Self {
         Self {
-            agent: ureq::Agent::config_builder()
-                // A 401 carries the address to ask for a token, so it is not an error.
-                .http_status_as_error(false)
-                .timeout_connect(Some(Duration::from_secs(15)))
-                .timeout_per_read(Some(SILENCE))
-                .timeout_per_write(Some(SILENCE))
-                .build()
-                .into(),
+            agent: agent(true),
+            near: agent(false),
             sign_in: Box::new(sign_in),
             tokens: Mutex::default(),
         }
@@ -226,26 +233,53 @@ impl Registry {
         succeed(sent, &url).map(drop)
     }
 
-    /// Brings an image and all its blobs into `store`. `progress` hears about each layer that
-    /// has to be downloaded.
+    /// Finds the document of an image for a platform. If there are `keys`, one of them has to have
+    /// signed it, or the list where it is.
+    fn find(&self, image: &Reference, platform: &Platform, keys: &[Key]) -> Result<Vec<u8>, Error> {
+        let (top, body) = self.manifest(image, &image.version)?;
+        let is_good = |body: &[u8]| -> Result<bool, Error> {
+            Ok(keys.is_empty() || self.is_signed(image, &Digest::of(body), keys)?)
+        };
+        let is_signed = is_good(&body)?;
+        let unsigned = || Error::Unsigned(image.to_string());
+        if top.manifests.is_none() {
+            return is_signed.then_some(body).ok_or_else(unsigned);
+        }
+        let chosen = platform
+            .choose(serde_json::from_slice(&body)?)
+            .ok_or_else(|| Error::Platform(format!("{}/{}", platform.os, platform.architecture)))?;
+        let body = self.manifest(image, &chosen.to_string())?.1;
+        match is_signed || is_good(&body)? {
+            true => Ok(body),
+            false => Err(unsigned()),
+        }
+    }
+
+    /// Checks that one of `keys` has signed an image, and gives the digest of the one for this
+    /// platform. It downloads nothing else.
+    pub fn verify(
+        &self,
+        image: &Reference,
+        platform: &Platform,
+        keys: &[Key],
+    ) -> Result<Digest, Error> {
+        if keys.is_empty() {
+            return Err(Error::Unsigned(image.to_string()));
+        }
+        Ok(Digest::of(&self.find(image, platform, keys)?))
+    }
+
+    /// Brings an image and all its blobs into `store`. If there are `keys`, only if one of them has
+    /// signed it. `progress` hears about each layer that has to be downloaded.
     pub fn pull(
         &self,
         image: &Reference,
         platform: &Platform,
         store: &Store,
+        keys: &[Key],
         progress: impl Fn(&crate::Descriptor) + Sync,
     ) -> Result<Image, Error> {
-        let (top, body) = self.manifest(image, &image.version)?;
-        let body = if top.manifests.is_some() {
-            let chosen = platform
-                .choose(serde_json::from_slice(&body)?)
-                .ok_or_else(|| {
-                    Error::Platform(format!("{}/{}", platform.os, platform.architecture))
-                })?;
-            self.manifest(image, &chosen.to_string())?.1
-        } else {
-            body
-        };
+        let body = self.find(image, platform, keys)?;
         let manifest: Manifest = serde_json::from_slice(&body)?;
         self.blob(image, &manifest.config, store)?;
         let missing: Vec<_> = manifest
@@ -331,6 +365,37 @@ impl Registry {
         Ok((serde_json::from_slice(&body)?, body))
     }
 
+    /// Something small that is beside an image, or nothing if it is not there. What is asked for by its
+    /// digest is that.
+    pub(crate) fn document(
+        &self,
+        image: &Reference,
+        path: &str,
+        accept: &str,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        let (response, url) = self.ask(image, path, accept, None)?;
+        // Some do not know what is asked for, and say so in one of these ways.
+        if matches!(response.status().as_u16(), 400 | 404 | 405) {
+            return Ok(None);
+        }
+        let mut body = Vec::new();
+        succeed(response, &url)?
+            .body_mut()
+            .as_reader()
+            .take(DOCUMENT_LIMIT)
+            .read_to_end(&mut body)?;
+        let name = path.rsplit('/').next().unwrap_or_default();
+        if let Ok(expected) = name.parse::<Digest>()
+            && !path.starts_with("referrers/")
+        {
+            let actual = Digest::of(&body);
+            if actual != expected {
+                return Err(Error::Mismatch { expected, actual });
+            }
+        }
+        Ok(Some(body))
+    }
+
     fn get(
         &self,
         image: &Reference,
@@ -338,6 +403,18 @@ impl Registry {
         accept: &str,
         range: Option<&str>,
     ) -> Result<Response, Error> {
+        let (response, url) = self.ask(image, path, accept, range)?;
+        succeed(response, &url)
+    }
+
+    /// Asks for something of an image. The answer may be that there is no such thing.
+    fn ask(
+        &self,
+        image: &Reference,
+        path: &str,
+        accept: &str,
+        range: Option<&str>,
+    ) -> Result<(Response, String), Error> {
         let url = format!(
             "{}/v2/{}/{path}",
             address(&image.registry),
@@ -359,7 +436,7 @@ impl Registry {
                 None,
             )?;
             if attempt == TIMES || !is_passing(response.status().as_u16()) {
-                return succeed(response, &url);
+                return Ok((response, url));
             }
             std::thread::sleep(PAUSE * (1 << attempt));
             attempt += 1;
@@ -377,6 +454,10 @@ impl Registry {
         // Some registries take blobs elsewhere, and what they give to sign in is not for there.
         let ours = call.url.starts_with(&format!("{host}/"));
         let key = format!("{host} {} {}", call.scope, call.actions);
+        let agent = match host.starts_with("https:") {
+            true => &self.agent,
+            false => &self.near,
+        };
         let mut request = |token: Option<&String>| -> Result<Response, Error> {
             let mut request = ureq::http::Request::builder()
                 .method(call.method.clone())
@@ -389,8 +470,8 @@ impl Registry {
             }
             let invalid = |e| Error::Protocol(format!("{}: {e}", call.url));
             let response = match &mut body {
-                None => self.agent.run(request.body(()).map_err(invalid)?),
-                Some((from, size)) => self.agent.run(
+                None => agent.run(request.body(()).map_err(invalid)?),
+                Some((from, size)) => agent.run(
                     request
                         .header("Content-Length", *size)
                         .body(ureq::SendBody::from_reader(from))
@@ -680,6 +761,17 @@ mod tests {
     }
 
     #[test]
+    fn encryption_is_not_lost_on_the_way() {
+        let listener = std::net::TcpListener::bind("localhost:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let url = format!("http://localhost:{port}/");
+        // As it would be when a server sends there.
+        let error = agent(true).get(&url).call().unwrap_err();
+        assert!(matches!(error, ureq::Error::RequireHttpsOnly(_)), "{error}");
+        assert!(Registry::new(|_| None).agent.config().https_only());
+    }
+
+    #[test]
     fn an_image_goes_and_comes_back_even_with_cuts() {
         let listener = std::net::TcpListener::bind("localhost:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -721,7 +813,7 @@ mod tests {
             max_build: None,
         };
         let back = registry("secreto")
-            .pull(&image, &platform, &to, |_| {})
+            .pull(&image, &platform, &to, &[], |_| {})
             .unwrap();
         let layer_back = std::fs::read(to.path(&back.manifest.layers[0].digest)).unwrap();
         assert!(layer_back == layer);

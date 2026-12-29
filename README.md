@@ -46,6 +46,8 @@ them, nor images for x86-64.
   `scan` looks for known flaws (CVE) in what an image has of Alpine, Debian, Ubuntu, Rocky, Alma and openSUSE, and in its packages of
   Python, npm and Go. It asks [osv.dev](https://osv.dev), which is told the names and versions of the packages, and only when you run it.
   `--fail-on high` makes a script stop. Of distributions that are no longer looked after nobody tells ([test](tests/scan.sh)).
+  `trust add ghcr.io/me --key cosign.pub` only lets in images from there that are signed with that key by
+  [cosign](https://github.com/sigstore/cosign), and `verify` tells whether one is ([test](tests/trust.sh)).
 - **Containers**: in the foreground, with a terminal (`-it`) or in the background (`-d`); `create`, `ps`,
   `logs`, `exec`, `cp`, `stop`, `kill`, `start`, `restart`, `rename`, `wait`, `rm`, `inspect`, `stats`;
   restart policies, health checks, memory and CPU limits, labels, and `events` to follow what happens to them.
@@ -57,6 +59,8 @@ them, nor images for x86-64.
   several, and enter or leave while it runs (`network connect`, `disconnect`). Those of `network create --internal` reach
   nothing else: neither the internet nor this computer. In Compose files, `networks:` does the same
   ([Linux and macOS](tests/networks.sh), [Windows](tests/networks.ps1)). With Windows images a network only gives names.
+  As root in Linux, `network create -d macvlan -o parent=eth0.20 --subnet 192.168.20.0/24 NAME` puts containers in the network of a card, or
+  in a VLAN of it, each as one more computer; `ipvlan` too ([test](tests/lan.sh)).
   In Linux containers `ping` works too.
 - **Packets**: `capture` saves the ones of a container, or the IPv4 ones of the computer, in a file for Wireshark,
   with no driver to install. In Linux containers `tcpdump` and `tshark` work too. As what their programs send goes
@@ -130,7 +134,8 @@ them, nor images for x86-64.
 
 - **`build`**: Dockerfiles with stages, cache, `.dockerignore`, `ARG`, `SHELL` and `HEALTHCHECK`. For
   Linux images also `RUN --mount`, here-documents, `ONBUILD`, `ADD` of addresses and archives (gzip,
-  bzip2, xz and zstd), and `FROM scratch`.
+  bzip2, xz and zstd), and `FROM scratch`. The Dockerfile, or an archive
+  with all the files, can also come through the input: `silobox build -t NAME - < FILE`.
 - **`compose`**: services that find each other by name, dependencies with conditions, volumes,
   secrets, configs and builds. Tried with projects of
   [awesome-compose](https://github.com/docker/awesome-compose), such as WordPress, Gitea, Django, Spring, ASP.NET, MongoDB with Express, and Elasticsearch with Kibana. What a file asks for and silobox cannot do is refused, or reported and left out.
@@ -233,6 +238,9 @@ options. Some things differ from Docker:
   Volumes have no such problem.
 - **In `-v`, a bare name is a volume** and a folder needs a path: `-v data:C:\data`,
   `-v .\code:C:\src:ro`.
+- **`volume create`** takes `--label`, and `-o type=none -o o=bind -o device=FOLDER` for a volume whose files are in
+  another folder, also in `compose` (`driver_opts`). That folder outlives the volume, and it does not start with what the
+  image has there. Volumes of other kinds, as NFS, are refused: mount them in the computer and give their folder.
 - **Published ports** open on every address of the computer. For Linux images, `-p 127.0.0.1:8080:80`
   opens one only there.
 - **`--cpus` is approximate** below one processor: Windows may give less than what is asked.
@@ -248,7 +256,7 @@ many milliseconds each step takes.
 
 Programs run on the kernel and the CPU of the computer, with nothing in between. On a Ryzen 9
 9950X3D, `silobox run --rm alpine true` gives the prompt back in 0.07 s, with network (median of 40), and Redis
-answers 220,000 `SET` a second to `redis-benchmark` in its container. Starting Nano Server,
+answers more than 350,000 `SET` a second to `redis-benchmark` in its container. Starting Nano Server,
 running `cmd /c exit 0` and getting the prompt back takes 0.6 s without network and 0.7 s with it
 (medians of 5). The first start of an image also unpacks it, which for Server Core
 (2.4 GB to download) takes about two minutes.
@@ -262,6 +270,25 @@ On Linux, next to Docker in the same machine of GitHub (Ubuntu 24.04, medians of
 | `exec` | 14 ms | 50 ms |
 | `iperf3` to a published port | 42 Gbit/s | 33 Gbit/s |
 | 20,000 small files | 1.51 s | 1.53 s |
+
+On Windows, next to Docker Desktop 4.96.1 with WSL 2 in the same laptop (i7-10870H, in a power plan
+that keeps it slow, so only compare one column with the other; medians of 4 or 5 turns, one of each at
+a time):
+
+| | silobox | Docker Desktop |
+|---|---:|---:|
+| Run a program and delete the container | 0.57 s | 1.48 s |
+| 5 M reads and 5 M writes of a byte (`dd`) | 6.5 s | 8.0 s |
+| 2,000 programs | 3.0 s | 4.9 s |
+| 2,000 `fork` | 0.96 s | 2.5 s |
+| 1,000 pipelines of three | 2.9 s | 3.7 s |
+| 2,000 files: write, read and delete | 0.20 s | 0.53 s |
+| The same in a folder of Windows | 7.5 s | 72 s |
+| 256 MB: write, read and delete | 0.54 s | 0.59 s |
+| The same in a folder of Windows | 0.73 s | 21 s |
+| Redis, `SET` / `GET` a second | 33,000 / 31,000 | 24,000 / 24,000 |
+| Redis, 16 at a time | 193,000 / 241,000 | 186,000 / 231,000 |
+| Only calculating | 17.4 s | 17.6 s |
 
 [`tests/speed.sh`](tests/speed.sh) measures it at every change.
 

@@ -18,7 +18,7 @@ use silobox_oci::{Descriptor, Digest, Image, Platform, Reference, Registry, Stor
 
 use crate::Failure;
 use crate::record::{Record, now};
-use crate::unzip;
+use crate::{trust, unzip};
 
 /// Files beside a container's directory.
 const BESIDE: [&str; 6] = ["json", "log", "log.old", "stop", "name", "lock"];
@@ -224,13 +224,10 @@ impl Home {
     /// Downloads what is missing of an image.
     pub fn pull(&self, reference: &Reference) -> Result<Image, Failure> {
         let store = self.store()?;
+        let keys = trust::keys(reference)?;
         let pull = |processor: &str| {
-            let platform = Platform {
-                os: self.os.name().into(),
-                architecture: processor.into(),
-                max_build: (self.os == Os::Windows).then(Host::build_number),
-            };
-            registry().pull(reference, &platform, &store, |layer| {
+            let platform = platform(self.os, processor);
+            registry().pull(reference, &platform, &store, &keys, |layer| {
                 eprintln!(
                     "silobox: downloading {} ({} MB)",
                     &layer.digest.hex()[..12],
@@ -402,6 +399,7 @@ impl Home {
     /// The directory of the volume `name`, made if it is not there.
     pub fn volume(&self, name: &str) -> Result<PathBuf, Failure> {
         let path = self.volume_path(name)?;
+        let device = self.volume_settings(name)?.device;
         let is_new = !path.is_dir();
         match self.os {
             Os::Linux => fs::create_dir_all(&path)?,
@@ -410,7 +408,14 @@ impl Home {
         if is_new {
             self.tell("volume", "create", name, []);
         }
-        Ok(path)
+        match device {
+            Some(device) if !device.is_dir() => {
+                let why = format!("the volume {name} is in {}", device.display());
+                Err(format!("{why}, which is not there").into())
+            }
+            Some(device) => Ok(device),
+            None => Ok(path),
+        }
     }
 
     /// The volumes that only this container has, which nobody gave a name.
@@ -425,6 +430,11 @@ impl Home {
     /// Whether a folder is a volume.
     pub fn is_volume(&self, path: &Path) -> bool {
         path.parent() == Some(&self.root.join("volumes"))
+    }
+
+    /// Fails if a volume cannot be called so.
+    pub fn volume_name(&self, name: &str) -> Result<(), Failure> {
+        self.volume_path(name).map(|_| ())
     }
 
     fn volume_path(&self, name: &str) -> Result<PathBuf, Failure> {
@@ -448,13 +458,17 @@ impl Home {
     pub fn remove_volume(&self, name: &str) -> Result<(), Failure> {
         let _lock = self.lock()?;
         let path = self.existing_volume(name)?;
+        let device = self.volume_settings(name)?.device;
+        let place = device.as_ref().unwrap_or(&path);
         for record in self.records()? {
             let folders = &record.settings.resources.folders;
-            if !record.is_leaving() && folders.iter().any(|f| Path::new(&f.host_path) == path) {
+            if !record.is_leaving() && folders.iter().any(|f| Path::new(&f.host_path) == place) {
                 return Err(format!("{name} is used by {}", record.title()).into());
             }
         }
+        // That of one whose files are elsewhere is empty.
         insist(|| Ok(fs::remove_dir_all(&path)?))?;
+        self.forget_volume(name)?;
         self.tell("volume", "destroy", name, []);
         Ok(())
     }
@@ -679,7 +693,7 @@ impl Home {
 
 /// The folder of the user for Linux images.
 #[cfg(windows)]
-fn own_folder() -> Result<PathBuf, Failure> {
+pub fn own_folder() -> Result<PathBuf, Failure> {
     let base = std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is not set")?;
     Ok(PathBuf::from(base).join("silobox"))
 }
@@ -687,7 +701,7 @@ fn own_folder() -> Result<PathBuf, Failure> {
 /// The folder of the user for Linux images, that nobody else can enter: what is inside can belong
 /// to anybody, and have programs that run with the rights of their owner.
 #[cfg(unix)]
-fn own_folder() -> Result<PathBuf, Failure> {
+pub fn own_folder() -> Result<PathBuf, Failure> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     let mac = cfg!(target_os = "macos");
     let path = if silobox_host::is_root() {
@@ -744,6 +758,15 @@ pub fn chain(layers: &[Descriptor]) -> impl Iterator<Item = Digest> {
             *parent = Some(id.clone());
             Some(id)
         })
+}
+
+/// The variant of images for a kind and a processor, in this computer.
+pub fn platform(os: Os, processor: &str) -> Platform {
+    Platform {
+        os: os.name().into(),
+        architecture: processor.into(),
+        max_build: (os == Os::Windows).then(Host::build_number),
+    }
 }
 
 /// A client that signs in with what `silobox login` keeps.

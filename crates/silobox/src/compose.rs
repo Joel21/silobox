@@ -28,11 +28,13 @@ use crate::builder::Build;
 use crate::container::Request;
 use crate::dockerfile::expand;
 use crate::home::{Home, Os, Wanted, is_attended, is_name};
+use crate::lan::{Card, Said};
 use crate::log;
 use crate::manage::{Exec, print_line};
 use crate::networks::{self, Definition};
 use crate::ports::parse_ports;
 use crate::record::{Health, Record, Status};
+use crate::volumes;
 
 /// What to wait for in a service another one depends on.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -56,8 +58,8 @@ struct Service {
 struct Project {
     name: String,
     services: BTreeMap<String, Service>,
-    /// Full names of the volumes it owns.
-    volumes: Vec<String>,
+    /// The volumes it owns, by their full names, and what is said of them.
+    volumes: BTreeMap<String, volumes::Definition>,
     /// The networks that it says something of: what people call them, and what they are. Nothing for
     /// those that it does not own.
     networks: BTreeMap<String, Option<Definition>>,
@@ -142,7 +144,7 @@ pub fn compose(arguments: &[String]) -> Result<ExitCode, Failure> {
             }
             if with_volumes {
                 let existing = home.volumes()?;
-                for volume in project.volumes.iter().filter(|v| existing.contains(v)) {
+                for volume in project.volumes.keys().filter(|v| existing.contains(v)) {
                     home.remove_volume(volume)?;
                     eprintln!("volume {volume} deleted");
                 }
@@ -228,7 +230,7 @@ impl Project {
             return Err(format!("not a name for a project: {name}; choose one with -p").into());
         }
 
-        // The name in the file, the full name, and whether it is this project's.
+        // The name in the file, the full name, and what it is if it is of this project.
         let mut volumes = BTreeMap::new();
         for (volume, settings) in entries("volumes", top.take("volumes"))? {
             let empty = Value::Object(Map::new());
@@ -242,8 +244,27 @@ impl Project {
                 None if external => volume.clone(),
                 None => format!("{name}_{volume}"),
             };
-            settings.finish(&["driver", "labels"]);
-            volumes.insert(volume.clone(), (full, external));
+            if let Some(driver) = settings.text("driver")?.filter(|d| d != "local") {
+                return Err(format!("volume {volume}: driver {driver}: not supported").into());
+            }
+            let mut wanted = BTreeMap::new();
+            for pair in pairs("driver_opts", settings.take("driver_opts"), '=')? {
+                let (option, value) = pair.split_once('=').unwrap_or((&pair, ""));
+                wanted.insert(option.to_owned(), value.to_owned());
+            }
+            if let Some(device) = wanted.get_mut("device")
+                && device.starts_with('.')
+            {
+                *device = folder.join(&*device).to_string_lossy().into_owned();
+            }
+            let mut definition = volumes::Definition::with_options(&wanted)
+                .map_err(|e| format!("volume {volume}: {}", e.0))?;
+            for pair in pairs("labels", settings.take("labels"), '=')? {
+                let (label, value) = pair.split_once('=').unwrap_or((&pair, ""));
+                definition.labels.insert(label.into(), value.into());
+            }
+            settings.finish(&[]);
+            volumes.insert(volume.clone(), (full, (!external).then_some(definition)));
         }
         let mut networks = Networks::new();
         let default = (format!("{name}_default"), Some(Definition::default()));
@@ -266,11 +287,16 @@ impl Project {
             if !is_name(&full) {
                 return Err(format!("not a name for a network: {full}").into());
             }
-            if let Some(driver) = settings.text("driver")?.filter(|d| d != "bridge") {
-                return Err(format!("network {network}: driver {driver}: not supported").into());
-            }
+            let driver = settings.text("driver")?.unwrap_or("bridge".into());
+            let card = match driver.as_str() {
+                "macvlan" | "ipvlan" => Some(read_card(network, &driver, &mut settings)?),
+                "bridge" => None,
+                _ => {
+                    return Err(format!("network {network}: driver {driver}: not supported").into());
+                }
+            };
             settings.finish(&["labels", "attachable"]);
-            let definition = (!external).then_some(Definition { internal });
+            let definition = (!external).then_some(Definition { internal, card });
             networks.insert(network.clone(), (full, definition));
         }
         let mut files = Files::new();
@@ -321,8 +347,7 @@ impl Project {
             services,
             volumes: volumes
                 .into_values()
-                .filter(|(_, external)| !external)
-                .map(|(full, _)| full)
+                .filter_map(|(full, own)| Some((full, own?)))
                 .collect(),
         };
         project.waves(&project.services.keys().cloned().collect())?;
@@ -437,9 +462,14 @@ impl Project {
 
     /// Brings services up, waiting for what each one needs.
     fn up(&self, home: &Home, chosen: &BTreeSet<String>) -> Result<(), Failure> {
+        // The others are made when a container has them.
+        let empty = volumes::Definition::default();
+        for (name, definition) in self.volumes.iter().filter(|v| *v.1 != empty) {
+            home.define_volume(name, definition)?;
+        }
         for (name, definition) in &self.networks {
             match definition {
-                Some(definition) => home.define_network(name, *definition)?,
+                Some(definition) => home.define_network(name, definition)?,
                 None if home.network(name)?.is_none() && home.uses_network(name)?.is_none() => {
                     let why = format!("there is no network {name}; see silobox network create");
                     return Err(why.into());
@@ -807,7 +837,27 @@ fn replace_variables(
     Ok(())
 }
 
-type Volumes = BTreeMap<String, (String, bool)>;
+type Volumes = BTreeMap<String, (String, Option<volumes::Definition>)>;
+/// What a file says of the network of a card.
+fn read_card(name: &str, driver: &str, settings: &mut Fields) -> Result<Card, Failure> {
+    let mut options = BTreeMap::new();
+    for (option, value) in entries("driver_opts", settings.take("driver_opts"))? {
+        options.insert(option.clone(), scalar("driver_opts", value)?);
+    }
+    let config = settings.take("ipam").map(|i| list(i.get("config")));
+    let config = config.unwrap_or_default();
+    let first = config.first();
+    let text = |what: &str| first.and_then(|c| c.get(what)).and_then(Value::as_str);
+    let said = Said {
+        driver,
+        options,
+        subnet: text("subnet"),
+        gateway: text("gateway"),
+        range: text("ip_range"),
+    };
+    Ok(Card::read(&said).map_err(|e| format!("network {name}: {}", e.0))?)
+}
+
 /// The networks of a file, by the name that they have in it, with what people call them.
 type Networks = BTreeMap<String, (String, Option<Definition>)>;
 
@@ -1344,7 +1394,7 @@ networks:
     fn a_whole_file_is_understood() {
         let project = sample().unwrap();
         assert_eq!(project.name, "shop");
-        assert_eq!(project.volumes, ["shop_data"]);
+        assert_eq!(project.volumes.keys().collect::<Vec<_>>(), ["shop_data"]);
         assert_eq!(
             project.networks.keys().collect::<Vec<_>>(),
             ["shop_default", "shop_front"]
