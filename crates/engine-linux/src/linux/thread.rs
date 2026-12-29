@@ -184,11 +184,11 @@ impl Block {
     /// The vector registers, as Linux writes them for the handlers of signals.
     fn vectors(&self) -> Vec<u8> {
         // SAFETY: they are where Linux left them, or where this file did, with their size.
-        unsafe {
+        let all = unsafe {
             let size = self.vectors.add(468).cast::<u32>().read_unaligned();
             std::slice::from_raw_parts(self.vectors, size.max(FIRST_VECTORS as u32) as usize)
-        }
-        .to_vec()
+        };
+        without_matrices(all)
     }
 
     fn set_vectors(&mut self, new: &[u8]) {
@@ -300,22 +300,30 @@ impl Block {
     }
 }
 
-/// The size of all the vector registers of this processor.
+/// The registers of matrices. Linux only lets programs use them if they ask, which is not possible here,
+/// and otherwise it does not count them: they need more room than programs have for their signals.
+const MATRICES: u64 = 3 << 17;
+
+/// The size of all the vector registers that programs can use.
 fn whole() -> usize {
     static SIZE: OnceLock<usize> = OnceLock::new();
     *SIZE.get_or_init(|| {
-        let all = std::arch::x86_64::__cpuid_count(0xd, 0);
-        (all.ebx as usize).max(FIRST_VECTORS)
+        let ends = (2..63).filter(|i| known() >> i & 1 == 1).map(|i| {
+            let one = std::arch::x86_64::__cpuid_count(0xd, i);
+            // Its size, and where it starts.
+            (one.eax + one.ebx) as usize
+        });
+        ends.max().unwrap_or(0).max(FIRST_VECTORS)
     })
 }
 
-/// The ones that this system uses.
+/// The ones that this system uses, and programs can.
 fn known() -> u64 {
     // SAFETY: any processor that has `rdfsbase` has it, and Linux lets programs use it.
     unsafe {
         let (low, high): (u32, u32);
         std::arch::asm!("xgetbv", in("ecx") 0, out("eax") low, out("edx") high);
-        u64::from(high) << 32 | u64::from(low)
+        (u64::from(high) << 32 | u64::from(low)) & !MATRICES
     }
 }
 
@@ -350,6 +358,16 @@ pub fn kept_vectors(mut all: Vec<u8>, only_first: bool) -> Vec<u8> {
     all.resize(whole() + 4, 0);
     settle(&mut all, known());
     all
+}
+
+/// What Linux left, without the registers of matrices: it keeps how they are set up even if nobody has
+/// asked to use them, and then it is larger than what a frame can have here.
+fn without_matrices(all: &[u8]) -> Vec<u8> {
+    if all.len() > whole() + 4 {
+        kept_vectors(all[..whole()].to_vec(), false)
+    } else {
+        all.to_vec()
+    }
 }
 
 /// Leaves vector registers that somebody has written in a way that the processor takes, as otherwise
@@ -1368,4 +1386,24 @@ unsafe extern "C" fn elsewhere(
     shared::tell(&what);
     // SAFETY: when this returns it happens again, and then the process ends.
     unsafe { libc::signal(signal, libc::SIG_DFL) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_is_kept_fits_in_the_frame_of_a_signal() {
+        assert_eq!(known() & MATRICES, 0);
+        let size = kept_vectors(whole_vectors(&[]), false).len();
+        assert_eq!(size, whole() + 4);
+        assert!(size as u64 <= crate::frame::MOST_VECTORS, "{size}");
+        // As Linux leaves them where there are matrices: 64 bytes at 2752, and its mark.
+        let mut all = vec![7; 2752 + 64 + 4];
+        all[512..520].copy_from_slice(&(known() | MATRICES).to_le_bytes());
+        let kept = without_matrices(&all);
+        assert_eq!(kept.len(), size);
+        assert_eq!(kept[468..472], (size as u32).to_le_bytes());
+        assert_eq!(kept[512..520], known().to_le_bytes());
+    }
 }

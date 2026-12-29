@@ -47,7 +47,8 @@ them, nor images for x86-64.
   Python, npm, Java (Maven), Go, and Rust if built with `cargo auditable`. It asks [osv.dev](https://osv.dev), which is told the names and versions of the packages, and only when you run it.
   `--fail-on high` makes a script stop. Of distributions that are no longer looked after nobody tells ([test](tests/scan.sh)).
   `build` also takes `ADD` of repositories of git, `https://.../name.git#branch:folder`, and all a build can be in one:
-  `build -t app https://.../name.git#branch:folder`. They are cloned in a container with the image `alpine/git`.
+  `build -t app https://.../name.git#branch:folder`. They are cloned in a container with the image `alpine/git`,
+  and `--keep-git-dir` leaves the history too. `ADD --checksum` stops the build if what comes is not that file or that commit.
   `trust add ghcr.io/me --key cosign.pub` only lets in images from there that are signed with that key by
   [cosign](https://github.com/sigstore/cosign), and `verify` tells whether one is ([test](tests/trust.sh)).
 - **Containers**: in the foreground, with a terminal (`-it`) or in the background (`-d`); `create`, `ps`,
@@ -57,10 +58,10 @@ them, nor images for x86-64.
   look inside and keep the result; with Windows images, the last two once it has ended. In Linux ones `attach` also
   writes, and there are `pause`, `export`, `import` and `--tmpfs`. `inspect` gives the JSON that Docker does, and `--format` takes the same templates.
 - **Network**: published ports, TCP and UDP, also ranges and any free one (`-P`, `port`), or no network at all.
-  Linux containers with the same `--network NAME` find each other by theirs, and no others can reach them. One can be in
+  Containers with the same `--network NAME` find each other by theirs, and no others can reach them. One can be in
   several, and enter or leave while it runs (`network connect`, `disconnect`). Those of `network create --internal` reach
   nothing else: neither the internet nor this computer. In Compose files, `networks:` does the same
-  ([Linux and macOS](tests/networks.sh), [Windows](tests/networks.ps1)). With Windows images a network only gives names.
+  ([Linux and macOS](tests/networks.sh), [Windows](tests/networks.ps1), [Windows images](tests/networks-images.ps1)).
   As root in Linux, `network create -d macvlan -o parent=eth0.20 --subnet 192.168.20.0/24 NAME` puts containers in the network of a card, or
   in a VLAN of it, each as one more computer; `ipvlan` too ([test](tests/lan.sh)).
   In Linux containers `ping` works too.
@@ -108,7 +109,8 @@ them, nor images for x86-64.
   WinUSB, is whole. `silobox usb take DEVICE` has the system leave one for the containers to have all of it, and `usb give` gives it
   back; they need an administrator, and in macOS so does the container. Windows images get all the devices of the same class, as
   Windows does it. In Android it is the user who lets silobox use each device, and there are no serial ports. Tried with
-  simulated devices ([Windows](tests/usb.ps1), [Linux](tests/usb.sh), [macOS](tests/usb-mac.sh)): cameras and sound have not been.
+  simulated devices ([Windows](tests/usb.ps1), [Linux](tests/usb.sh), [macOS](tests/usb-mac.sh)) and, of the real ones, with
+  a disk on Linux, only reading it. Cameras and sound have not been.
 - **`--hardware`** (Linux) gives a container the hardware that is not USB, by its kind: `fpga` (Alveo cards, with the XRT of the
   computer if the image has none), `uio` (AXI of Zynq and Versal), `jtag`, `gpio`, `i2c`, `spi`, `serial`, `pwm`, `iio` and `vfio`, or only one of
   them with `gpio=gpiochip0`. `silobox hardware` lists what there is, and `x-hardware: [uio, gpio]` is the same in a Compose file. No root is
@@ -169,11 +171,24 @@ You need Linux for x86-64 or arm64 with kernel 5.13 or later, systemd, and two p
 `target/release/silobox` in your `PATH`. `silobox doctor` tells what is missing. Ubuntu 24.04 and later do not let
 programs without a profile make containers without being root, and `doctor` prints the profile to add.
 
-Where nobody can have namespaces, or Linux is older, `SILOBOX_PLAIN=1` makes containers without them, as on Android, and
-nothing has to be installed. It needs `silobox-guest` beside `silobox`: `cargo build --release` in `crates/guest`. They
-are not closed, as [SECURITY.md](SECURITY.md) says. That is how it has been tried in a cluster with Linux 4.18 and
-without being root: with `--gpus all`, NCCL between the A100 of two nodes goes over InfiniBand as fast as outside
-the containers, 11.6 GB/s.
+With an older Linux, from 4.18 on, nothing has to be installed, and `run --read-only` makes closed containers, which can
+write in their volumes and in `--tmpfs`, and use the network of the computer. The others are made without namespaces, as on
+Android, and are not closed, as [SECURITY.md](SECURITY.md) says. They need `silobox-guest` beside `silobox`:
+`cargo build --release` in `crates/guest`. `SILOBOX_PLAIN=1` does the same where nobody can have namespaces. That is how it
+has been tried in a cluster, without being root: with `--gpus all`, NCCL between the A100 of two nodes goes over InfiniBand
+as fast as outside the containers, 11.6 GB/s.
+
+Where your folder is in a disk of the network, as in clusters, the first container of an image has it copied to `$TMPDIR` of
+that computer, for the next ones to open its files quickly. `SILOBOX_NEAR` is another place for them, and `0` is none.
+
+In a node of that cluster, against SingularityCE 4.2.2, with images that can only be read:
+
+| | silobox | SingularityCE |
+|---|---|---|
+| Start and end | 115 ms | 539 ms |
+| Python that imports many modules | 647 ms | 1,112 ms |
+| 32 containers at once | 1.0 s | 4.4 s |
+| Reading 1,244 files of the image | 19 ms | 18 ms |
 
 For images of 32 bits on ARM, put `silobox-arm` there too: `cargo build --release` in `crates/arm`.
 
@@ -252,6 +267,7 @@ options. Some things differ from Docker:
   opens one only there.
 - **`--cpus` is approximate** below one processor: Windows may give less than what is asked.
 - **In Windows images, `COPY` does not follow links**, and `ADD` neither downloads nor unpacks.
+- **Over SSH**, on Windows, Linux containers work as in a window, also with `--gpus`.
 
 Linux images and containers are kept in `%LOCALAPPDATA%\silobox`, and Windows ones in
 `%ProgramData%\silobox`. On Linux, in `~/.local/share/silobox`, and on macOS in
@@ -269,25 +285,43 @@ running `cmd /c exit 0` and getting the prompt back takes 0.6 s without network 
 (2.4 GB to download) takes about two minutes.
 
 On Linux, next to Docker in the same machine of GitHub (Ubuntu 26.04 on an AMD EPYC 9V45, medians of 20 for the first three, of 5
-for the rest, and one turn of ending, Redis and `iperf3`). Where both are the kernel of Linux at work, they do the same. The last column is
-`--isolation kernel`, that is slower where a program makes others or uses folders of the computer:
+for the rest, and one turn of ending, Redis and `iperf3`). Where both are the kernel of Linux at work, they do the same:
 
-| | silobox | Docker | silobox, isolated |
+| | silobox | Docker |
+|---|---:|---:|
+| Run a program and delete the container, with network | 31 ms | 179 ms |
+| The same, without network | 24 ms | 119 ms |
+| Another program in a container that is up (`exec`) | 4 ms | 35 ms |
+| End a container that does not heed | 156 ms | 253 ms |
+| 1 M reads and 1 M writes of a byte (`dd`) | 0.66 s | 0.65 s |
+| 500 programs | 0.11 s | 0.10 s |
+| 500 `fork` | 0.06 s | 0.06 s |
+| 200 pipelines of three | 0.10 s | 0.09 s |
+| 2,000 files: write, read and delete | 0.15 s | 0.16 s |
+| The same in a folder of the computer | 0.11 s | 0.12 s |
+| Redis, `SET` / `GET` a second | 102,000 / 101,000 | 104,000 / 102,000 |
+| Redis, 16 at a time | 1.14 M / 1.41 M | 1.08 M / 1.31 M |
+| `iperf3` to a published port | 45 Gbit/s | 41 Gbit/s |
+| Only calculating | 1.07 s | 1.04 s |
+
+With `--isolation kernel` the programs do not reach the kernel, which Docker alone does not offer. gVisor does, without a virtual
+machine either. This is next to it, as Docker runs it (release 20261229, with its usual settings), in another machine of GitHub
+(AMD EPYC 9V74) and with the same medians ([test](.github/workflows/compare.yml)):
+
+| | silobox, isolated | gVisor | Docker, not isolated |
 |---|---:|---:|---:|
-| Run a program and delete the container, with network | 31 ms | 179 ms | 25 ms |
-| The same, without network | 24 ms | 119 ms | 25 ms |
-| Another program in a container that is up (`exec`) | 4 ms | 35 ms | 3 ms |
-| End a container that does not heed | 156 ms | 253 ms | 104 ms |
-| 1 M reads and 1 M writes of a byte (`dd`) | 0.66 s | 0.65 s | 0.93 s |
-| 500 programs | 0.11 s | 0.10 s | 0.10 s |
-| 500 `fork` | 0.06 s | 0.06 s | 0.13 s |
-| 200 pipelines of three | 0.10 s | 0.09 s | 0.26 s |
-| 2,000 files: write, read and delete | 0.15 s | 0.16 s | 0.04 s |
-| The same in a folder of the computer | 0.11 s | 0.12 s | 0.26 s |
-| Redis, `SET` / `GET` a second | 102,000 / 101,000 | 104,000 / 102,000 | 213,000 / 207,000 |
-| Redis, 16 at a time | 1.14 M / 1.41 M | 1.08 M / 1.31 M | 1.34 M / 1.71 M |
-| `iperf3` to a published port | 45 Gbit/s | 41 Gbit/s | 50 Gbit/s |
-| Only calculating | 1.07 s | 1.04 s | 1.04 s |
+| Run a program and delete the container, with network | 28 ms | 274 ms | 261 ms |
+| Another program in a container that is up (`exec`) | 3 ms | 29 ms | 43 ms |
+| 1 M reads and 1 M writes of a byte (`dd`) | 0.50 s | 7.46 s | 1.13 s |
+| 500 programs | 0.13 s | 0.57 s | 0.12 s |
+| 500 `fork` | 0.13 s | 0.69 s | 0.06 s |
+| 200 pipelines of three | 0.24 s | 1.10 s | 0.10 s |
+| 2,000 files: write, read and delete | 0.03 s | 0.16 s | 0.16 s |
+| The same in a folder of the computer | 0.31 s | 0.37 s | 0.13 s |
+| Redis, `SET` / `GET` a second | 197,000 / 208,000 | 32,000 / 33,000 | 87,000 / 88,000 |
+| Redis, 16 at a time | 1.10 M / 1.47 M | 0.46 M / 0.51 M | 0.92 M / 1.15 M |
+| `iperf3` to a published port | 26 Gbit/s | 26 Gbit/s | 34 Gbit/s |
+| Only calculating | 1.43 s | 1.43 s | 1.43 s |
 
 On Windows, next to Docker Desktop 4.96.1 with WSL 2 in the same laptop (i7-10870H, in a power plan
 that keeps it slow, so only compare one column with the other; medians of 4 or 5 turns, one of each at

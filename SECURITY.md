@@ -17,7 +17,8 @@ last version gets corrections.
   that its container was not given is a vulnerability. So is a file written outside its place by an image or an archive.
 - On Linux, so is a way for a program in a container to act as anybody but the users of its container, to see the files
   of others, or to have capabilities outside. With `--privileged` only the last part of this holds, and as root nothing.
-- On Android, and on Linux with `SILOBOX_PLAIN`, containers are **not closed at all**: what they see is made up inside
+- On Android, and on Linux with `SILOBOX_PLAIN` or older than 5.12, containers are **not closed at all**, but on Linux those
+  with `--read-only` whose user is root, which have namespaces: what they see is made up inside
   their own processes, and a program that wants to can get around it and do what silobox can do. In Android that is what
   the application can: its own files and the network, but nothing of the other applications.
   With `--sandbox` they are closed: Linux stops each of their calls that names a file, another process or a connection, and silobox, in
@@ -31,11 +32,12 @@ last version gets corrections.
   Desktop; in Docker for Linux they do not. So services of yours without a password are within their reach. `--no-host`,
   or `x-no-host: true` in a Compose file, closes that way, and `--network none` all of them. With `none` Windows and macOS themselves deny the network to all the
   processes of the container; `--no-host` is only what silobox does.
-- Linux containers of different networks cannot reach each other, and those that only have networks made with
+- Containers of different networks cannot reach each other, and those that only have networks made with
   `network create --internal` cannot get out: it is a vulnerability if they do. On Linux the kernel sees to it, with a bridge
   for each network. On Windows and macOS silobox does, in the process that serves the calls of the container, so somebody who took over that
-  process could get around it; on macOS an internal one is also denied the internet by the system. It does not hold for the networks of
-  Windows images, without namespaces (an internal one does not start there), nor for ports that are published on purpose.
+  process could get around it; on macOS an internal one is also denied the internet by the system. With Windows images
+  it is Windows, out of the container. It does not hold without namespaces (an internal one does not start there), nor for ports that are
+  published on purpose.
 - A network of a card (`network create -d macvlan` or `ipvlan`, only for root in Linux) puts a container in that network as if it were another
   computer: all that is there can come to all its ports. The number of a VLAN is put by the computer, so a container cannot send
   anything to others. A small process, with the rights of root, makes those interfaces and does nothing else; without such

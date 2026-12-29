@@ -27,6 +27,30 @@ check mount "*denied*" "$($s run --rm alpine mount -t tmpfs x /mnt 2>&1)"
 check reads-image "*denied*" "$($s run --rm -u 1000 alpine sh -c 'cat /etc/shadow' 2>&1)"
 check terminal "*/dev/pts/*" "$(script -qec "$s run --rm -it alpine tty" /dev/null)"
 check image-is-kept "no" "$($s run --rm alpine rm /etc/motd; $s run --rm alpine sh -c '[ -e /etc/motd ] || echo gone; echo no')"
+# One shell asks again and again, so that it knows the folder, and others change it meanwhile.
+check changes "1 0 new 0 file 0 again 0 through 1 " "$($s run --rm alpine sh -c '
+    f=/etc/apk/keys k=$(ls /etc/apk/keys | head -1)
+    is() { [ -e "$f/$1" ] && r=1 || r=0; printf "%s " $r; }
+    for i in 1 2 3 4 5 6; do [ -e $f/$k ]; read x < $f/$k; done; is $k
+    rm $f/$k; is $k
+    echo new > $f/$k; read x < $f/$k; printf "%s " $x
+    rm -r $f; is $k
+    echo file > $f; read x < $f; printf "%s " $x; is $k
+    rm $f; mkdir $f; echo again > $f/a; read x < $f/a; printf "%s " $x; is $k
+    rm -r /etc/apk; mkdir -p /other/keys; echo through > /other/keys/$k; ln -s /other /etc/apk; read x < $f/$k; printf "%s " $x; is $k')"
+# Who only reads its image can have namespaces even where Linux is old.
+if unshare -Ur true 2>/dev/null; then
+    mkdir -p "$work/v"; echo in > "$work/v/f"
+    closed() { $s run --rm --read-only "$@" 2>&1; }
+    check closed "1 nt.host" "$(closed --hostname nt.host alpine sh -c 'echo $$ $(hostname)')"
+    check closed-files "0" "$(closed alpine sh -c 'for f in /a /etc/a /usr/a /etc/apk/a /etc/passwd /proc/sys/kernel/domainname /sys/fs/cgroup/a; do (echo x > $f) 2>/dev/null && echo "wrote $f"; done; echo 0')"
+    check closed-mounts "" "$(closed alpine sh -c 'grep -E " /(sys|proc/sys|etc|usr|lib|bin)[ /]" /proc/mounts | grep -v -E "[ ,]ro[, ]| /etc/(hosts|hostname|resolv.conf) "')"
+    check closed-volumes "in out ro tmp" "$(echo $(closed -v "$work/v:/new/deep" -v "$work/v:/usr/share/none/ro:ro" --tmpfs /tmp alpine sh -c 'cat /new/deep/f; echo out > /new/deep/g; cat /usr/share/none/ro/g; (echo x > /usr/share/none/ro/h) 2>/dev/null || echo ro; echo tmp > /tmp/a; cat /tmp/a'))"
+    check closed-alone "1" "$(closed --network none alpine sh -c 'ping -c1 -W1 127.0.0.1 >/dev/null && ls /sys/class/net | wc -l' | tail -1)"
+    $s run -d --name pt3 --read-only alpine sleep 60 >/dev/null
+    check closed-exec "sleep closed" "$($s exec pt3 sh -c 'cat /proc/1/comm; (touch /q) 2>/dev/null || echo closed' | xargs)"
+    $s rm -f pt3 >/dev/null
+fi
 check owner "1000:1000" "$($s run --rm -u 1000:1000 alpine sh -c 'touch /tmp/a; mkdir /tmp/b; stat -c %u:%g /tmp/a')"
 check forbids "*denied*" "$($s run --rm -u 1000 alpine touch /etc/new 2>&1)"
 check groups "10 12" "$($s run --rm -u 1000:10 --group-add 12 alpine id -G)"

@@ -128,6 +128,8 @@ impl System {
     ) -> Result<Self, Error> {
         no()
     }
+    /// Ends one whose silobox was killed.
+    pub fn end_abandoned(_: &str) {}
     /// Opens one that there is.
     pub fn open(_: &str) -> Result<Self, Error> {
         no()
@@ -142,6 +144,10 @@ impl Connection {
     /// Makes one.
     pub fn new(_: u128, _: &[Port]) -> Result<Self, Error> {
         no()
+    }
+    /// Closes it to those that are not of its networks.
+    pub fn fence(&self, _: Option<&[Ipv4Addr]>, _: bool) -> Result<(), Error> {
+        match self.0 {}
     }
     /// Leaves it to others.
     pub fn leave(self) {
