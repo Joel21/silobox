@@ -1,8 +1,8 @@
 //! What a container can ask Linux for, by number. Made from the profile of Docker, which is where
 //! the names come from: `seccomp/default.json` of https://github.com/moby/profiles, commit
 //! 9ee3204f0d0cfa19ca2c6a7b0fcf5a2b353954ae, Apache-2.0. Here each processor has its numbers, in
-//! pieces with the first and the last, and `socketcall` is not among them, as it would hide which
-//! socket is asked for.
+//! pieces with the first and the last, and `socketcall` is apart, as it would hide which socket is
+//! asked for.
 
 use super::Table;
 
@@ -81,6 +81,28 @@ pub const AMD64: Table = Table {
     clone3: 435,
     socket: 41,
     personality: 135,
+    risky: &[
+        (29, 31),
+        (64, 71),
+        (101, 101),
+        (154, 154),
+        (206, 210),
+        (216, 216),
+        (237, 245),
+        (248, 250),
+        (256, 256),
+        (275, 276),
+        (278, 279),
+        (298, 298),
+        (303, 304),
+        (310, 312),
+        (323, 323),
+        (333, 333),
+        (425, 427),
+        (438, 438),
+        (447, 447),
+    ],
+    all_sockets: None,
     private: None,
 };
 
@@ -186,6 +208,28 @@ pub const X86: Table = Table {
     clone3: 435,
     socket: 359,
     personality: 136,
+    risky: &[
+        (26, 26),
+        (117, 117),
+        (123, 123),
+        (245, 249),
+        (257, 257),
+        (274, 282),
+        (286, 288),
+        (294, 294),
+        (313, 313),
+        (315, 317),
+        (336, 336),
+        (341, 342),
+        (347, 349),
+        (374, 374),
+        (385, 385),
+        (393, 402),
+        (425, 427),
+        (438, 438),
+        (447, 447),
+    ],
+    all_sockets: Some(102),
     private: None,
 };
 
@@ -267,6 +311,23 @@ pub const ARM64: Table = Table {
     clone3: 435,
     socket: 198,
     personality: 92,
+    risky: &[
+        (0, 4),
+        (75, 77),
+        (117, 117),
+        (180, 197),
+        (217, 219),
+        (234, 239),
+        (241, 241),
+        (264, 265),
+        (270, 272),
+        (282, 282),
+        (292, 292),
+        (425, 427),
+        (438, 438),
+        (447, 447),
+    ],
+    all_sockets: None,
     private: None,
 };
 
@@ -379,5 +440,25 @@ pub const ARM: Table = Table {
     clone3: 435,
     socket: 281,
     personality: 136,
+    risky: &[
+        (26, 26),
+        (117, 117),
+        (243, 247),
+        (253, 253),
+        (274, 279),
+        (298, 311),
+        (319, 321),
+        (340, 340),
+        (342, 344),
+        (364, 364),
+        (370, 371),
+        (376, 378),
+        (388, 388),
+        (393, 402),
+        (425, 427),
+        (438, 438),
+        (447, 447),
+    ],
+    all_sockets: None,
     private: Some((0xf_0001, 0xf_0006)),
 };

@@ -11,6 +11,7 @@ mod attach;
 mod build_linux;
 mod builder;
 mod cards;
+mod closed;
 mod compose;
 mod container;
 mod context;
@@ -27,6 +28,7 @@ mod linux;
 mod log;
 mod manage;
 mod more;
+mod networks;
 mod pcap;
 mod ports;
 mod profile;
@@ -127,7 +129,8 @@ Images and volumes:
   rmi      Delete images; their files go with the next prune
   volume   ls, create [NAME], inspect NAME..., rm NAME..., or prune: those without
            a name that no container has; with -a, also those with one
-  network  ls, create NAME, inspect NAME..., or rm NAME...: those of --network NAME
+  network  ls, create [--internal] NAME, inspect NAME..., rm NAME..., prune, or
+           connect or disconnect NAME CONTAINER: those of --network NAME
   prune    Delete the files that no image or container uses, and the network if
            there are no containers. First, with --containers, those that have
            ended; with --volumes, the same as volume prune; with -a, the images
@@ -193,8 +196,19 @@ with the same exit code.
                        in Linux also host: with the network of this computer
   --no-host            Do not let it reach, as host.docker.internal, what only
                        listens inside this computer (Linux images)
-  --network NAME       The same as nat, and those with the same NAME find each
-                       other by theirs; --network-alias adds one more
+  --sandbox            For what you do not trust (Linux images): a root without
+                       rights, files that cannot change but in /tmp and volumes,
+                       no network but internal ones, 512 processes and, in Linux,
+                       fewer calls to its kernel. Say how much memory with -m
+  --read-only          Nobody can change its files, but for volumes and --tmpfs
+  --pids-limit N       The most processes it may have, counting their threads
+  --security-opt no-new-privileges
+                       No program has more rights than who starts it
+  --network NAME       The same as nat, but only with those of the same NAME, that
+                       find each other by theirs; --network-alias adds one more.
+                       It can be given several times. One made with `silobox
+                       network create --internal` has no way out at all
+  --ip ADDRESS         Always this one, from 172.30.0.3 to 172.30.0.254 (Linux)
   -l, --label NAME=VALUE
                        Something to find it by, with `ps --filter`
   --pull always        Look for a newer image first
@@ -222,13 +236,12 @@ Only when silobox runs in Linux:
                        it away; ALL, every one
   --privileged         All the rights, and nothing hidden. Even so, its root is
                        not the one of this computer, if you are not
-  --security-opt no-new-privileges|seccomp=unconfined
-  --read-only          Nobody can change its files, but for volumes and --tmpfs
+  --security-opt seccomp=unconfined
+                       Let it ask its kernel for anything
   --init               Put a small program first, that ends well and takes care
                        of what others leave
   --device PATH[:PATH] Give it a device of this computer
   --shm-size SIZE      The most that /dev/shm holds (64m)
-  --pids-limit N       The most processes it may have
   --memory-swap SIZE   The most memory together with that in the disk
   --cpuset-cpus LIST   The processors it uses, such as 0-3,8
   --ulimit NAME=N[:N]  A limit for each process, such as nofile=1024:4096
@@ -807,6 +820,9 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
         }),
         // Not for people: it starts the programs of containers that see only some cards.
         cards::COMMAND => return Ok(ExitCode::from(cards::run()? as u8)),
+        // Nor these: they are for the containers of Windows images with `--sandbox`.
+        closed::COMMAND => return Ok(ExitCode::from(closed::run()? as u8)),
+        closed::OPEN => closed::open(rest)?,
         // Not for people: it runs inside the containers of `build`.
         "place" => {
             let [plan] = rest else {

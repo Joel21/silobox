@@ -25,7 +25,7 @@ use std::hash::BuildHasher;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-pub use account::{Account, Pair, account};
+pub use account::{Account, MOST, Pair, account};
 pub use below::{Below, below, direct, remove};
 pub use extra::{Extra, MOUNTS, limit, rights};
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
@@ -34,7 +34,7 @@ pub use file::{MAP_FROM, list, read_list};
 pub use folder::{FILES, TAG, WORK, close, copy, flatten, lay, open_in, reopen};
 pub use image::{Change, Image, Kind as ImageKind, Layer, Tag, unpack};
 pub use item::{Device, Item, Piece};
-pub use program::{Folder, ProcessInfo, Program, Streams, Usage};
+pub use program::{Folder, Near, ProcessInfo, Program, Streams, Usage};
 pub use store::{Pack, Part, Writer, discard, is_settled, settle};
 pub use text::{decode, encode};
 pub use usb::{UsbDevice, UsbNews, UsbPart, UsbReports, UsbWanted, UsbWay, split};

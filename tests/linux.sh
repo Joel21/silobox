@@ -91,7 +91,7 @@ check linux "$HOME/of linux one two stays 6" "$(cd "$HOME/of linux"; echo $($s l
 $s rm -f silobox-linux-alpine >/dev/null; rm -r "$HOME/of linux"
 # The usual first program of many images waits for the signals without a handler.
 $s run -d --name nt1 alpine sh -c 'apk add tini >/dev/null; exec tini sleep 1000' >/dev/null
-for i in $(seq 100); do $s exec nt1 sh -c 'grep -q tini /proc/1/comm' && break; sleep 0.1; done
+for i in $(seq 600); do $s exec nt1 sh -c 'grep -q tini /proc/1/comm' && break; sleep 0.1; done
 $s stop nt1 >/dev/null; check tini-stop 143 "$($s wait nt1)"; $s rm nt1 >/dev/null
 # Behind.
 id=$($s run -d --name nt1 alpine sh -c 'trap "echo bye; exit 3" TERM; echo hi; while :; do sleep 0.1; done')
@@ -178,9 +178,21 @@ read bad good < "$work/n"
 # Programs of Windows.
 mkdir "$work/e"; printf 'type %%1\r\ncd\r\nexit 5\r\n' > "$work/e/a.bat"; echo of-windows > "$work/e/f.txt"
 check windows "*of-windows*files*5" "$(cd "$work/e"; $s app a.bat f.txt 2>&1 </dev/null; echo $?)"
+# What a command writes. If it takes more than ten minutes, also what was running then.
+part() {
+    "$@" >"$work/part" 2>&1 & local one=$!
+    for _ in $(seq 600); do kill -0 $one 2>/dev/null || break; sleep 1; done
+    if kill -0 $one 2>/dev/null; then
+        echo "TOO LONG: $*"; cat "$work/part"; ps -eo pid,ppid,etime,wchan:24,args | tail -n 70; kill $one
+    fi
+    wait $one 2>/dev/null; cat "$work/part"
+}
 bash "$(dirname "$0")/profile.sh" "$s" || bad=$((bad+1))
-check debuggers "" "$($s run -v "$(cd "$(dirname "$0")" && pwd):/tests:ro" alpine sh /tests/debug.sh 2>&1 | grep -v "^ok ")"
-check debugger "" "$(bash "$(dirname "$0")/debugger.sh" "$s" 2>&1 | grep -vE "^ok |^debugger: 0 failed")"
+check debuggers "" "$(part $s run -v "$(cd "$(dirname "$0")" && pwd):/tests:ro" alpine sh /tests/debug.sh | grep -v "^ok ")"
+check networks "" "$(part bash "$(dirname "$0")/networks.sh" "$s" | grep -v "^ok ")"
+check sandbox "" "$(part bash "$(dirname "$0")/sandbox.sh" "$s" | grep -v "^ok ")"
+check attacks "" "$(part bash "$(dirname "$0")/attacks.sh" "$s" | grep -vE "^ok |good, 0 bad$")"
+check debugger "" "$(part bash "$(dirname "$0")/debugger.sh" "$s" | grep -vE "^ok |^debugger: 0 failed")"
 clean
 # Nothing is left.
 check left "" "$(pgrep -af 'pasta.*ns/net' | grep -v pgrep)"

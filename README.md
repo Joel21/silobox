@@ -46,7 +46,10 @@ them, nor images for x86-64.
   look inside and keep the result; with Windows images, the last two once it has ended. In Linux ones `attach` also
   writes, and there are `pause`, `export`, `import` and `--tmpfs`. `inspect` gives the JSON that Docker does, and `--format` takes the same templates.
 - **Network**: published ports, TCP and UDP, also ranges and any free one (`-P`, `port`), or no network at all.
-  Containers run with the same `--network NAME` find each other by theirs.
+  Linux containers with the same `--network NAME` find each other by theirs, and no others can reach them. One can be in
+  several, and enter or leave while it runs (`network connect`, `disconnect`). Those of `network create --internal` reach
+  nothing else: neither the internet nor this computer. In Compose files, `networks:` does the same
+  ([Linux and macOS](tests/networks.sh), [Windows](tests/networks.ps1)). With Windows images a network only gives names.
   In Linux containers `ping` works too.
 - **Packets**: `capture` saves the ones of a container, or the IPv4 ones of the computer, in a file for Wireshark,
   with no driver to install. In Linux containers `tcpdump` and `tshark` work too. As what their programs send goes
@@ -190,8 +193,14 @@ options. Some things differ from Docker:
   what you install with `apt` is there the next time. It sees your disks, with your rights.
 - `--cap-add SYS_ADMIN` lets the programs of a Linux image mount `tmpfs`, `proc`, `overlay` and other folders of the
   container, and make spaces of names, which on Windows and macOS are only seen inside it.
-- **On Linux**, `run` also takes the other `--cap-add`, `--cap-drop`, `--privileged`, `--read-only`, `--init`, `--device`,
-  `--ulimit`, `--pids-limit`, `--shm-size`, `--sysctl`, `--network host` and others of Docker. On Windows they do nothing
+- **`--sandbox`** closes a container as much as silobox can, for what you do not trust: its files cannot be changed,
+  but for `/tmp` and its volumes; it has no network, or only internal ones; no capabilities, devices nor way to get more
+  rights; and 512 processes at most. `x-sandbox: true` in a Compose file. It is not a virtual machine: the kernel is still
+  shared ([test](tests/sandbox.sh), [ways out that are tried](tests/escape.c)). With Windows images it is the same, but that they
+  have no networks at all, and get folders of the computer only with `:ro` ([test](.github/workflows/containers.yml)). Parts of it go alone too: `--read-only`, `--pids-limit` and
+  `--security-opt no-new-privileges`, with Linux images.
+- **On Linux**, `run` also takes the other `--cap-add`, `--cap-drop`, `--privileged`, `--init`, `--device`,
+  `--ulimit`, `--shm-size`, `--sysctl`, `--network host` and others of Docker. On Windows they do nothing
   and it is said. As root it also works, with its files in `/var/lib/silobox`. `--gpus` has been tried with
   NVIDIA, in WSL and, without namespaces, in a cluster.
 - **Linux or Windows.** If an image exists for both, silobox takes the Linux one, unless told

@@ -14,7 +14,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use silobox_common::{FILES, ProcessInfo, Program, Streams, Usage, UsbDevice, UsbNews, WORK};
+use silobox_common::{FILES, Near, ProcessInfo, Program, Streams, Usage, UsbDevice, UsbNews, WORK};
 use silobox_profile::{Profile, Session};
 
 use crate::groups::Group;
@@ -90,6 +90,8 @@ struct Running {
     changes: PathBuf,
     made: Vec<String>,
     address: Ipv4Addr,
+    /// Its cables to other containers.
+    cables: Mutex<net::Cables>,
     /// Whether its image is for 32 bits.
     narrow: bool,
     /// The files of its devices of USB, and what Linux told of them.
@@ -332,7 +334,20 @@ impl Coming {
         let bad = |e: io::Error| e.to_string();
         send(&self.line, &(), None).map_err(bad)?;
         // It closes the line when it is the program.
-        match receive::<Reply>(&self.line).map_err(bad)? {
+        let mut said = receive::<Reply>(&self.line).map_err(bad)?;
+        #[cfg(target_arch = "x86_64")]
+        if let Some((Reply::Sockets(tight), Some(asks))) = said {
+            crate::sockets::serve(asks, self.number, tight).map_err(bad)?;
+            said = receive::<Reply>(&self.line).map_err(bad)?;
+        }
+        if let Some((Reply::Warden(roots, most), Some(asks))) = said {
+            if let Some(end) = terminal {
+                crate::warden::has_terminal(end);
+            }
+            crate::warden::serve(asks, roots, most).map_err(bad)?;
+            said = receive::<Reply>(&self.line).map_err(bad)?;
+        }
+        match said {
             None => Ok(self.carriers.start(terminal).map_err(bad)?),
             Some((Reply::Failed(why, Some(code)), _)) => {
                 let text = format!("silobox: {why}\n");
@@ -532,6 +547,18 @@ pub fn set_hosts(name: &str, more: &[(String, String)]) -> Result<(), String> {
     write().map_err(|e: io::Error| e.to_string())
 }
 
+/// The networks where the container is from now on, and the others that are in them.
+pub fn set_networks(networks: &[String], near: Option<&[Near]>) -> Result<(), String> {
+    let running = running()?;
+    if running.plain.is_some() {
+        return Ok(());
+    }
+    let near = near.unwrap_or_default();
+    hold(&running.cables)
+        .set(running.first, running.address, networks, near)
+        .map_err(|e| format!("the network of the container: {e}"))
+}
+
 fn all_of(all: &[UsbDevice]) -> (BTreeSet<String>, Vec<UsbNews>) {
     let nodes = all.iter().flat_map(|d| d.nodes.clone()).collect();
     (nodes, all.iter().flat_map(UsbDevice::news).collect())
@@ -638,7 +665,7 @@ fn members(running: &Running) -> Result<Vec<(i32, String)>, String> {
 
 /// All that comes from this process, with what Linux says of each. Those that lose the one that
 /// started them come to this one.
-fn below() -> Vec<(i32, String)> {
+pub fn below() -> Vec<(i32, String)> {
     let all = fs::read_dir("/proc").into_iter().flatten().flatten();
     let all: HashMap<i32, (i32, String)> = all
         .filter_map(|entry| {
@@ -882,12 +909,20 @@ pub fn run(
     for (name, text) in [
         ("hosts", hosts(address, &setup.name, &setup.hosts)),
         ("hostname", format!("{}\n", setup.name)),
-        ("resolv.conf", net::names(&program.extra)),
+        ("resolv.conf", net::names(&program)),
     ] {
         fs::write(own.join(name), text).map_err(bad)?;
         mounts.push((own.join(name), format!("etc/{name}")));
     }
     let is_plain = plain::is_on();
+    if is_plain && program.inside {
+        let why = "without namespaces nothing closes an internal network; see silobox doctor";
+        return Err(why.to_owned());
+    }
+    if is_plain && program.extra.read_only && !program.extra.sandbox {
+        let why = "without namespaces only --sandbox closes the files; see silobox doctor";
+        return Err(why.to_owned());
+    }
     if !is_plain && sys::is_old() {
         return Err("this Linux is too old for containers; see silobox doctor".into());
     }
@@ -919,7 +954,10 @@ pub fn run(
             if is_plain {
                 plain::share_ports(&program);
                 let group = Group::new(first, &unit, &program);
-                return (group, Ok(Ok(net::Connection::none())));
+                return (
+                    group,
+                    Ok(Ok((net::Connection::none(), net::Cables::default()))),
+                );
             }
             let network = scope.spawn(|| net::connect(first, &program, folder));
             let group = Group::new(first, &unit, &program);
@@ -927,7 +965,7 @@ pub fn run(
         });
         // First what the container itself says, as without it nothing else goes well.
         let (made, terminal) = coming.ready()?;
-        let network = network.map_err(|_| "a thread has ended".to_owned())??;
+        let (network, cables) = network.map_err(|_| "a thread has ended".to_owned())??;
         let limited = program.memory.is_some()
             || program.processor.is_some()
             || program.extra.processes.is_some();
@@ -949,6 +987,7 @@ pub fn run(
             changes: changes.clone(),
             made,
             address,
+            cables: Mutex::new(cables),
             narrow: program.narrow,
             usb: Mutex::new(all_of(&program.usb)),
             plain,
