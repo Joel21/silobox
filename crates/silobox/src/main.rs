@@ -8,6 +8,7 @@ mod app;
 mod archive;
 mod arguments;
 mod attach;
+mod audit;
 mod build_linux;
 mod builder;
 mod cards;
@@ -32,6 +33,7 @@ mod linux;
 mod log;
 mod made_of;
 mod manage;
+mod mine;
 mod more;
 mod networks;
 mod pcap;
@@ -43,6 +45,8 @@ mod resources;
 mod rpm;
 mod scan;
 mod screen;
+mod sif;
+mod squash;
 mod startup;
 mod template;
 mod trust;
@@ -118,6 +122,9 @@ Containers:
            also those of this computer, with one of its addresses as NAME
   profile  Tell where the programs of a container spend their time (Linux):
            profile [-t SECONDS] [-o FILE] NAME. See help profile
+  audit    Tell what a container of `run --audit FILE` did with the network, the
+           devices and the files of the computer (Linux): audit FILE. See help
+           audit
   debug    Let gdb or lldb look at a program of a container, instruction by
            instruction (Linux): debug NAME [NUMBER]. See help debug
 
@@ -195,6 +202,9 @@ with the same exit code.
   --env-file FILE      Set the variables in a file, one per line
   -u USER              Run as this user, such as ContainerAdministrator
   -w PATH              Directory to start in
+  --mine               As one more program of yours: with your user, your folder, the
+                       one where you are and, in Linux, the network of this computer.
+                       As Apptainer does; it is not for what you do not trust
   --entrypoint PROGRAM Replace the program of the image
   -h, --hostname NAME  Name of the computer inside
   --add-host NAME:IP   Add a name to its hosts file
@@ -245,11 +255,16 @@ with the same exit code.
   --usb DEVICE         Give it a device of USB: all of them, a kind (0403:6001, and
                        :SERIAL for only one) or what is in a place (1-4), as
                        `silobox usb` tells. It can be plugged in later
+  --usb-only-read      Those devices can only be asked and read: what would change
+                       them, or is not known, does not reach them (Linux images,
+                       in Windows and macOS)
   --restart POLICY     When its program ends: no (default), always, on-failure,
                        or on-failure:TIMES
   --stop-signal NAME   The signal that asks its program to end (Linux)
   --profile FILE       When it ends, write there where its time went; see
                        help profile (Linux)
+  --audit FILE         Write there all that it does with the network, the devices
+                       and the files of this computer; see help audit (Linux)
   --stop-timeout N     Seconds that it has then, instead of 10
   --health-cmd LINE    Check that it is well with this command
   --health-interval, --health-timeout, --health-start-period TIME
@@ -392,6 +407,18 @@ fn main() -> ExitCode {
     })
 }
 
+/// What `run` and `create` are asked for, with what has to be looked for in this computer.
+fn whole_run(rest: &[String]) -> Result<arguments::Run, Failure> {
+    let mut run = parse_run(rest)?;
+    if run.mine {
+        mine::apply(&mut run.request)?;
+    }
+    if let Some(name) = sif::as_image(&run.request.image)? {
+        run.request.image = name;
+    }
+    Ok(run)
+}
+
 fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
     match command {
         // As Docker calls them too.
@@ -428,7 +455,7 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
             return dispatch(what, rest);
         }
         "create" => {
-            let run = parse_run(rest)?;
+            let run = whole_run(rest)?;
             if run.behind {
                 return Err(UsageError("create has no -d".into()).into());
             }
@@ -436,7 +463,7 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
             print_line(&home.create(&run.request)?);
         }
         "run" => {
-            let run = parse_run(rest)?;
+            let run = whole_run(rest)?;
             let reference = run.request.image.parse()?;
             let home = Home::for_image(&reference, run.platform)?;
             if !run.behind {
@@ -692,6 +719,7 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
             pcap::capture(&names[0], options.value("-w").unwrap_or("-"))?;
         }
         "profile" => profile::profile(rest)?,
+        "audit" => audit::audit(rest)?,
         "debug" => return debug::debug(rest),
         "pull" => {
             let options = Options::parse(rest, &[], &["--platform"])?;
@@ -724,7 +752,15 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
                 .value("-o")
                 .ok_or_else(|| UsageError("save needs a file: -o FILE".into()))?;
             let names = options.names(1..=usize::MAX)?;
-            Home::having_image(&names[0].parse()?)?.save(names, file.as_ref())?;
+            let home = Home::having_image(&names[0].parse()?)?;
+            if file.ends_with(".sif") {
+                let [name] = names else {
+                    return Err(UsageError("a .sif has only one image".into()).into());
+                };
+                home.save_sif(name, file.as_ref())?;
+            } else {
+                home.save(names, file.as_ref())?;
+            }
         }
         "load" => {
             // -i, as in Docker, or the file alone.
@@ -735,6 +771,10 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
                 .or(options.value("--input"))
                 .or(names.first().map(String::as_str))
                 .ok_or_else(|| UsageError("load needs a file".into()))?;
+            if sif::is_sif(file.as_ref()) {
+                print_line(&sif::load_file(file.as_ref())?);
+                return Ok(ExitCode::SUCCESS);
+            }
             for name in Home::load(file.as_ref())? {
                 print_line(&name);
             }
@@ -858,6 +898,7 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
             Some("linux") => distro::USAGE,
             Some("exec") => EXEC_USAGE,
             Some("profile") => PROFILE_USAGE,
+            Some("audit") => audit::USAGE,
             Some("debug") => DEBUG_USAGE,
             Some("build") => BUILD_USAGE,
             Some("compose") => COMPOSE_USAGE,

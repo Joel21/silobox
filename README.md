@@ -43,6 +43,8 @@ them, nor images for x86-64.
 
 - **Images**: `pull`, `push`, `tag`, `images`, `history`, `rmi`, with downloads that resume; `login` for private
   registries, with the password kept by the system; `save` and `load` for files that Docker reads too, and those of Podman.
+  Files `.sif` of Apptainer and SingularityCE are run as they are, in every system (`silobox run tool.sif`), and `save -o tool.sif`
+  makes them from any image. Encrypted ones are not read, and the signatures of the others are not checked ([test](tests/sif.sh)).
   `scan` looks for known flaws (CVE) in what an image has of Alpine, Debian, Ubuntu, Red Hat, Rocky, Alma and openSUSE, and in its packages of
   Python, npm, Java (Maven), Go, and Rust if built with `cargo auditable`. It asks [osv.dev](https://osv.dev), which is told the names and versions of the packages, and only when you run it.
   `--fail-on high` makes a script stop. Of distributions that are no longer looked after nobody tells ([test](tests/scan.sh)).
@@ -101,6 +103,15 @@ them, nor images for x86-64.
   Some programs compile their CUDA code the first time, which can take a minute, and the driver keeps it in a folder
   that goes away with the container. A volume and `CUDA_CACHE_PATH` keep it, as in
   `-v nvcache:/nvcache -e CUDA_CACHE_PATH=/nvcache`: `llama.cpp` for Linux goes from 41 s to 1.4 s.
+- **Knowing what an unknown program does** (Linux images): `run --audit FILE` writes whom it talks to and what it asks for, what it
+  tells each device of USB or serial port, which files of the computer it reads, changes or deletes, which programs it runs and
+  what it was not let do. `silobox audit FILE` prints what matters first: another firmware for a device, erasing it, or files that could be
+  read and now look encrypted; `--html PAGE` makes a page. `FILE.pcapng` has all the bytes of the network and of USB, for
+  Wireshark. Of what matters, it also has which functions of the program were running and the instructions there, and
+  `FILE.code` keeps the code that it made in memory, to look at with Ghidra or the like. The program sees nothing different ([test](tests/audit.sh)), but it may know that it is in a container, so looking for
+  that is told too. It goes with `--sandbox`, and `--usb` then opens only that device. With `--usb-only-read`, what
+  would change a device, or is not known, does not reach it (Windows and macOS). In Linux it uses `--isolation kernel`, so without USB yet. A
+  report with nothing in it does not prove that a program is safe, and what is encrypted is seen so.
 - **USB**: `--usb all`, `--usb 0403:6001` (its kind, and `:SERIAL` for only one) or `--usb 1-4` (where it is plugged)
   gives a device to a container, also if it is plugged in later. `silobox usb` lists them, with what a container would get of each.
   In Linux containers, `libusb`, `hidraw`, `/dev/ttyUSB0` and `/dev/ttyACM0` work on every system, and
@@ -236,6 +247,9 @@ options. Some things differ from Docker:
   shared ([test](tests/sandbox.sh), [ways out that are tried](tests/escape.c)). With Windows images it is the same, but that they
   have no networks at all, and get folders of the computer only with `:ro` ([test](.github/workflows/containers.yml)). Parts of it go alone too: `--read-only`, `--pids-limit` and
   `--security-opt no-new-privileges`, with Linux images. So does `--init`.
+- **`--mine`** is the other end, for programs you do trust and want close: they run as you, in the folder where you are, with
+  your own folder and, on Linux, the network of the computer and the variables of Slurm and MPI. It is what Apptainer does by
+  itself: `silobox run --mine tool.sif` ([test](tests/mine.sh)).
 - **`--isolation kernel`**, on Linux with an x86-64 processor, goes further: the programs of the container do not reach
   the kernel. Their system calls are served by silobox, with the engine that runs Linux images where there is no Linux, in
   processes that can hardly do anything. There is still no virtual machine. It takes no devices, graphics cards, programs of

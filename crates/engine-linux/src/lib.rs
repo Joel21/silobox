@@ -12,9 +12,11 @@
 
 mod again;
 mod aio;
+mod audit;
 #[cfg_attr(windows, path = "windows/bridge.rs")]
 #[cfg_attr(unix, path = "unix/bridge.rs")]
 mod bridge;
+mod caller;
 mod calls;
 mod changes;
 #[cfg_attr(
@@ -172,7 +174,7 @@ pub use guard::{
     run, set_hosts, set_networks, set_usb, share_volumes, signal, stop, usage,
 };
 pub use silobox_common::{
-    Change, Extra, Folder, Image, ImageKind, Lan, Layer, MOUNTS, Near, ProcessInfo, Program,
+    Change, Extra, Folder, Image, ImageKind, Lan, Layer, MOUNTS, Mine, Near, ProcessInfo, Program,
     Streams, Tag, Usage, UsbDevice, discard, is_settled, limit, pack, private_folder, rights,
     settle, unpack,
 };
