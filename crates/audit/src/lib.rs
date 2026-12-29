@@ -8,12 +8,16 @@
 //! All that comes here may have been chosen by a program that wants to deceive whoever reads it.
 
 mod flows;
+pub mod linux;
 mod log;
 mod names;
 mod orders;
 mod pcap;
+mod plain;
+mod radio;
 mod report;
 mod usb;
+pub mod windows;
 
 use std::net::SocketAddr;
 
@@ -50,10 +54,20 @@ pub enum Kind {
     Network,
     /// A device of USB.
     Usb,
+    /// Bluetooth: the adapter, and the devices behind it.
+    Radio,
     /// A serial port.
     Serial,
     /// Something of the computer, out of the container.
     File,
+    /// The registry of Windows.
+    Registry,
+    /// A disk, or another device, without going through its files.
+    Device,
+    /// Another program of the computer, that it did not start.
+    Process,
+    /// What the computer has when it ends and did not have before.
+    Left,
     /// It wants to know whether somebody looks at it.
     Watched,
     /// What it was not let do.
@@ -162,6 +176,8 @@ pub enum Record {
     Report(u32, u8),
     /// A serial port, and whether the program sends the bytes.
     Serial(String, bool),
+    /// A packet of a Bluetooth adapter, that starts with its kind, and whether this computer sends it.
+    Radio(bool),
     /// Something of the computer, and whether it was not let.
     File(Use, String, bool),
     /// The name that something had, and the one that it has.
@@ -180,8 +196,18 @@ pub enum Record {
     Calls(u32, String, Vec<Frame>),
     /// Code that a process has written in its memory, and where. The bytes are the code.
     Code(u32, u64),
+    /// What a process says or is told through a connection, before it is encrypted or once it is not: its number,
+    /// which connection of it, and whether it is the one who says it. The bytes are what is said, and
+    /// none if it is over.
+    Plain(u32, u64, bool),
     /// A file has something that people can read, or at least that is not random.
     Readable(String),
+    /// A packet of the network from its IP header on, and whether the program sends it.
+    Packet(bool),
+    /// A name that it has asked for, of which kind, and what the answer was, if there is one.
+    Asked(String, u16, Vec<std::net::IpAddr>),
+    /// Something that was already understood, and the process that did it.
+    Told(Level, Kind, u32, String, String),
     /// Something to be told as it is.
     Blind(String),
 }
