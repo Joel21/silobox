@@ -172,6 +172,8 @@ impl Home {
     /// silobox in `Library/Application Support`.
     pub fn linux() -> Result<Self, Failure> {
         let root = own_folder()?;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        silobox_engine_native::live_in(&root);
         for name in [
             "layers",
             "containers",
@@ -430,6 +432,15 @@ impl Home {
     /// Whether a folder is a volume.
     pub fn is_volume(&self, path: &Path) -> bool {
         path.parent() == Some(&self.root.join("volumes"))
+    }
+
+    /// Whether a folder is where a volume has its files, which may be elsewhere.
+    pub fn is_of_volume(&self, path: &Path) -> bool {
+        let has = |name: String| {
+            self.volume_settings(&name)
+                .is_ok_and(|s| s.device.as_deref() == Some(path))
+        };
+        self.is_volume(path) || self.volumes().is_ok_and(|all| all.into_iter().any(has))
     }
 
     /// Fails if a volume cannot be called so.

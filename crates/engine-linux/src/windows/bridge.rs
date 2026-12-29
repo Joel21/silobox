@@ -9,6 +9,7 @@ use std::mem::ManuallyDrop;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 use std::os::windows::io::{AsRawSocket, IntoRawSocket};
 use std::ptr::{null, null_mut};
+use std::sync::atomic::Ordering;
 
 use windows_sys::Win32::Foundation::{GetLastError, HANDLE};
 use windows_sys::Win32::Networking::WinSock::*;
@@ -21,7 +22,7 @@ use crate::doors::{self, Kind, Known};
 use crate::echo;
 use crate::errno::Errno;
 use crate::kernel::Key;
-use crate::net::{HOST, Net, Outside, Passed, Work, count, from_windows, to_windows};
+use crate::net::{HOST, Net, Outside, Passed, SAME, Work, count, from_windows, to_windows};
 use crate::pipe::{Address, LARGE, key};
 use crate::shared::{self, kernel};
 
@@ -110,6 +111,7 @@ fn store(address: SocketAddr, six: bool) -> (SOCKADDR_STORAGE, i32) {
 /// An address of Windows as the container has to see it.
 fn seen(address: SocketAddr) -> SocketAddr {
     let ip = match address.ip().to_canonical() {
+        ip if ip.is_loopback() && SAME.load(Ordering::Relaxed) => ip,
         IpAddr::V4(ip) => from_windows(ip).into(),
         IpAddr::V6(ip) if ip.is_loopback() => HOST.into(),
         six => six,
@@ -199,6 +201,7 @@ pub fn run() {
     let port = shared::port();
     let mut all: HashMap<u32, Box<Connection>> = HashMap::new();
     let mut listeners = HashMap::new();
+    let mut here = HashMap::new();
     let mut data = WSADATA::default();
     // SAFETY: the structure is right.
     unsafe { WSAStartup(0x202, &mut data) };
@@ -234,6 +237,10 @@ pub fn run() {
                     open(&mut listeners, port);
                     continue;
                 }
+                if let Work::Here(at) = work {
+                    open_here(&mut here, at);
+                    continue;
+                }
                 if let Work::Cut = work {
                     if let Some(c) = all.get_mut(&id) {
                         broken(c, id);
@@ -264,8 +271,8 @@ fn open(all: &mut HashMap<u16, SOCKET>, port: u16) {
         // The programs of this computer can find it at the same port, unless it is closed to them or
         // somebody has it.
         let at = |port| SocketAddr::from((to_windows(own), port));
-        let usual = (!inside).then(|| publish(at(port), port).ok()).flatten();
-        match usual.map_or_else(|| publish(at(0), port), Ok) {
+        let usual = (!inside).then(|| take(at(port), port).ok()).flatten();
+        match usual.map_or_else(|| take(at(0), port), Ok) {
             Ok(socket) => {
                 all.insert(port, socket);
                 doors::open(Kind::Stream, port, port_of(socket));
@@ -279,9 +286,56 @@ fn open(all: &mut HashMap<u16, SOCKET>, port: u16) {
         }
     } else if !listens && let Some(socket) = all.remove(&port) {
         doors::close(Kind::Stream, port_of(socket));
-        // SAFETY: the thread that has it ends with this, and does not close it.
-        unsafe { closesocket(socket) };
+        stop(socket);
         kernel(|k| k.net.open.retain(|&p| p != port));
+    }
+}
+
+/// Has a thread that listens end.
+fn stop(socket: SOCKET) {
+    // SAFETY: the thread that has it ends with this, and does not close it.
+    unsafe { closesocket(socket) };
+}
+
+fn is_taken(error: &std::io::Error) -> bool {
+    let kinds = [ErrorKind::AddrInUse, ErrorKind::PermissionDenied];
+    kinds.contains(&error.kind())
+}
+
+/// Listens at an address of this computer for a program that does, or stops if none does any more.
+fn open_here(all: &mut HashMap<SocketAddr, Vec<SOCKET>>, at: SocketAddr) {
+    let listens = kernel(|k| k.net.who_listens(at).is_some());
+    if listens && !all.contains_key(&at) {
+        let own = kernel(|k| k.net.own());
+        let any = SocketAddr::from((Ipv4Addr::UNSPECIFIED, at.port()));
+        let wanted = match at.ip().to_canonical() {
+            // One of the sixth version is for both.
+            IpAddr::V6(ip) if ip.is_unspecified() => vec![any, at],
+            IpAddr::V4(ip) if ip == own => vec![any],
+            ip => vec![SocketAddr::new(ip, at.port())],
+        };
+        let mut sockets = Vec::new();
+        let mut done = true;
+        for at in wanted {
+            match publish(at, at.port()) {
+                Ok(socket) => sockets.push(socket),
+                Err(e) => done &= !sockets.is_empty() && !is_taken(&e),
+            }
+        }
+        if !done {
+            sockets.drain(..).for_each(stop);
+        }
+        all.insert(at, sockets);
+        kernel(|k| {
+            k.net.here.push((at, done));
+            if let Some(socket) = k.net.who_listens(at) {
+                let key = key(&socket);
+                k.wake(&[key]);
+            }
+        });
+    } else if !listens && let Some(sockets) = all.remove(&at) {
+        sockets.into_iter().for_each(stop);
+        kernel(|k| k.net.here.retain(|h| h.0 != at));
     }
 }
 
@@ -302,7 +356,9 @@ fn start(all: &mut HashMap<u32, Box<Connection>>, id: u32, work: &Work, port: HA
         Work::Packets(six, _) => (true, *six),
         // They only have the fourth.
         Work::Near(_) => (true, false),
-        Work::Accepted(_) | Work::Listen(_) | Work::Echo(_) | Work::Cut => (false, false),
+        Work::Accepted(_) | Work::Listen(_) | Work::Here(_) | Work::Echo(_) | Work::Cut => {
+            (false, false)
+        }
     };
     // SAFETY: takes no pointers but an empty one.
     let socket = unsafe {
@@ -381,7 +437,7 @@ fn start(all: &mut HashMap<u32, Box<Connection>>, id: u32, work: &Work, port: HA
                 }
                 (!done).then(|| WSAGetLastError() as u32)
             }
-            Work::Accepted(_) | Work::Listen(_) | Work::Echo(_) | Work::Cut => None,
+            Work::Accepted(_) | Work::Listen(_) | Work::Here(_) | Work::Echo(_) | Work::Cut => None,
         }
     };
     if let Some(number) = failure {
@@ -708,9 +764,47 @@ pub fn publish_packets(at: SocketAddr, to: u16) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Fails if somebody listens at that port of this computer, and at that address or at all of them.
+/// Windows lets one listen at all the addresses, and another at one of them, which is then who gets the
+/// connections. Linux does not, and neither of them would know.
+fn is_free(at: SocketAddr) -> std::io::Result<()> {
+    if at.port() == 0 || kernel(|k| k.net.is_talking(at.port())) {
+        return Ok(());
+    }
+    let all = at.ip().is_unspecified();
+    let any = match at.ip() {
+        IpAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
+        IpAddr::V6(_) => IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+    };
+    let family = if at.is_ipv6() { AF_INET6 } else { AF_INET };
+    let (address, size) = store(SocketAddr::new(any, at.port()), at.is_ipv6());
+    // SAFETY: the structures have the sizes that are said, and nobody else has the socket.
+    let failure = unsafe {
+        let socket = WSASocketW(i32::from(family), SOCK_STREAM, 0, null(), 0, 0);
+        // The usual way only fails for those that are at all the addresses. This one, also for the others.
+        let yes = i32::from(all);
+        let yes = (&raw const yes).cast();
+        setsockopt(socket, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, yes, 4);
+        let failed = bind(socket, (&raw const address).cast(), size) != 0;
+        let failure = if failed { WSAGetLastError() } else { 0 };
+        closesocket(socket);
+        failure
+    };
+    match failure {
+        WSAEADDRINUSE => Err(std::io::Error::from_raw_os_error(failure)),
+        _ => Ok(()),
+    }
+}
+
 /// Takes the connections to an address of this computer to a port of the container, until the
 /// socket that it returns is closed.
 pub fn publish(at: SocketAddr, port: u16) -> std::io::Result<SOCKET> {
+    is_free(at)?;
+    take(at, port)
+}
+
+/// The same, but whoever else is at that port.
+fn take(at: SocketAddr, port: u16) -> std::io::Result<SOCKET> {
     let listener = ManuallyDrop::new(TcpListener::bind(at)?);
     let socket = listener.as_raw_socket() as SOCKET;
     std::thread::spawn(move || {

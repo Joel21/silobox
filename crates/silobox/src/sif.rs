@@ -10,9 +10,12 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::thread;
 
+use serde::Deserialize;
 use serde_json::Value;
 use silobox_engine_linux::Image;
-use silobox_oci::{Digest, Reference, RunConfig};
+use silobox_oci::{
+    Digest, Hashing, Key, Reference, RunConfig, gocryptfs, key_in_message, luks, mark, signed_text,
+};
 
 use crate::Failure;
 use crate::build_linux::Temporary;
@@ -21,6 +24,7 @@ use crate::container::new_id;
 use crate::home::{Home, Os};
 use crate::record::now;
 use crate::squash::{Maker, Squash};
+use crate::trust;
 
 const LAUNCH: &[u8] = b"#!/usr/bin/env run-singularity\n";
 const MAGIC: &[u8] = b"SIF_MAGIC\0";
@@ -38,8 +42,12 @@ const DOCUMENT: u64 = 8 << 20;
 const FILES: i32 = 0x4004;
 const SIGNATURE: i32 = 0x4005;
 const JSON: i32 = 0x4006;
+/// The key of the files, for who has another one.
+const MESSAGE: i32 = 0x4008;
 const SQUASH: i32 = 1;
-const ENCRYPTED: i32 = 5;
+/// Encrypted by root, and by anybody else.
+const LUKS: i32 = 5;
+const GOCRYPTFS: i32 = 6;
 /// The files that a container starts with.
 const MAIN: i32 = 2;
 /// What a container has changed.
@@ -47,12 +55,18 @@ const CHANGES: i32 = 4;
 
 /// The whole configuration, for silobox itself.
 const CONFIG: &str = "silobox-config.json";
-const OWN: &str = "/.singularity.d/";
-const EXEC: &str = "/.singularity.d/actions/exec";
-const RUN: &str = "/.singularity.d/runscript";
+pub const OWN: &str = "/.singularity.d/";
+pub const EXEC: &str = "/.singularity.d/actions/exec";
+pub const RUN: &str = "/.singularity.d/runscript";
 
 struct Part {
     kind: i32,
+    number: u32,
+    /// Those that go together, and what it is about if it is a signature.
+    group: u32,
+    about: u32,
+    /// What a signature protects of what is told of it, but for its number.
+    told: Vec<u8>,
     name: String,
     offset: u64,
     size: u64,
@@ -90,6 +104,10 @@ fn parts(file: &mut File, head: &[u8; HEADER]) -> Result<Vec<Part>, Failure> {
         let name = part[73..201].split(|b| *b == 0).next().unwrap_or(&[]);
         out.push(Part {
             kind: i32::from_le_bytes(number(part, 0)),
+            number: u32::from_le_bytes(number(part, 5)),
+            group: u32::from_le_bytes(number(part, 9)),
+            about: u32::from_le_bytes(number(part, 13)),
+            told: [&part[13..17], &part[25..33], &part[41..49], &part[57..]].concat(),
             name: String::from_utf8_lossy(name).into_owned(),
             offset: u64::try_from(i64::from_le_bytes(number(part, 17)))?,
             size: u64::try_from(i64::from_le_bytes(number(part, 25)))?,
@@ -140,6 +158,15 @@ pub fn as_image(asked: &str) -> Result<Option<String>, Failure> {
     );
     let mut key = text.into_bytes();
     key.extend(head);
+    // One that was loaded before somebody was trusted has not been checked.
+    key.extend(trust::told_of_files()?.as_bytes());
+    let parts = parts(&mut file, &head)?;
+    let main = parts.iter().find(|p| p.kind == FILES && p.purpose == MAIN);
+    if main.is_some_and(|p| p.system != SQUASH) {
+        // What was read once with its key is not for who does not have it.
+        let settings = ["PEM_DATA", "PEM_PATH", "PASSPHRASE"].map(setting);
+        key.extend(mark(&serde_json::to_vec(&settings)?, &head)?);
+    }
     let key = Digest::of(&key);
     let reference: Reference = format!("{}:{}", name_of(path), &key.hex()[..16]).parse()?;
     if Home::having_image(&reference).is_err() {
@@ -174,22 +201,182 @@ pub fn load_file(path: &Path) -> Result<String, Failure> {
     Ok(reference.to_string())
 }
 
+/// What Apptainer reads of its variables, with either of its names.
+fn setting(name: &str) -> Option<String> {
+    let of = |who| std::env::var(format!("{who}_ENCRYPTION_{name}")).ok();
+    of("APPTAINER")
+        .or_else(|| of("SINGULARITY"))
+        .filter(|v| !v.is_empty())
+}
+
+/// Writes the squashfs of a file whose files are encrypted.
+fn decrypt(file: &mut File, main: &Part, parts: &[Part], to: &File) -> Result<(), Failure> {
+    let private = match setting("PEM_DATA") {
+        Some(text) => Some(text),
+        None => match setting("PEM_PATH") {
+            Some(path) => Some(fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?),
+            None => None,
+        },
+    };
+    let is_message = |p: &&Part| p.kind == MESSAGE && p.about == main.number && p.size <= DOCUMENT;
+    let key = match (private, parts.iter().find(is_message)) {
+        (Some(private), Some(part)) => {
+            let mut message = String::new();
+            file.seek(SeekFrom::Start(part.offset))?;
+            (&mut *file).take(part.size).read_to_string(&mut message)?;
+            key_in_message(&private, &message)?
+        }
+        (None, Some(_)) => {
+            let why = "it is encrypted: set APPTAINER_ENCRYPTION_PEM_PATH to the file with the private key";
+            return Err(why.into());
+        }
+        (_, None) => {
+            let why = "it is encrypted: set APPTAINER_ENCRYPTION_PASSPHRASE to its password";
+            setting("PASSPHRASE").ok_or(why)?.into_bytes()
+        }
+    };
+    let mut to = io::BufWriter::with_capacity(1 << 20, to);
+    if main.system == LUKS {
+        luks(&mut *file, main.offset, &key, &mut to)?;
+    } else {
+        const SETTINGS: &str = "gocryptfs.conf";
+        let mut outer = Squash::open(&mut *file, main.offset, main.size)?;
+        let settings = outer.read_file(SETTINGS, DOCUMENT)?;
+        let settings = settings.ok_or("what tells how it is encrypted is missing")?;
+        let names = outer.names()?;
+        let name = names.iter().find(|n| *n != SETTINGS);
+        let name = name.ok_or("it has no files")?;
+        let from = outer.open_file(name)?.ok_or("it has no files")?;
+        gocryptfs(&settings, from, &key, &mut to)?;
+    }
+    Ok(to.flush()?)
+}
+
+/// What a signature says that it has seen.
+#[derive(Deserialize)]
+struct Seen {
+    version: u32,
+    header: SeenHead,
+    objects: Vec<SeenPart>,
+}
+
+#[derive(Deserialize)]
+struct SeenHead {
+    digest: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SeenPart {
+    relative_id: u32,
+    descriptor_digest: String,
+    object_digest: String,
+}
+
+/// Checks that one of `keys` has signed what is run of a file, and all that goes with it.
+fn check(
+    file: &mut File,
+    head: &[u8; HEADER],
+    parts: &[Part],
+    keys: &[Key],
+) -> Result<(), Failure> {
+    /// What says that a number is that of a group.
+    const GROUP: u32 = 0xf000_0000;
+    let main = parts.iter().find(|p| p.kind == FILES && p.purpose == MAIN);
+    let group = main.ok_or("it has no files")?.group;
+    let all: Vec<_> = parts.iter().filter(|p| p.group == group).collect();
+    let first = all.iter().map(|p| p.number).min().unwrap_or_default();
+    let signatures = parts
+        .iter()
+        .filter(|p| p.kind == SIGNATURE && p.about == group && group & GROUP == GROUP);
+    let mut why = "it is not signed";
+    for part in signatures.filter(|p| p.size <= DOCUMENT) {
+        why = "nobody trusted has signed it";
+        let mut text = Vec::new();
+        file.seek(SeekFrom::Start(part.offset))?;
+        (&mut *file).take(part.size).read_to_end(&mut text)?;
+        let Some(text) = signed_text(keys, &text, now()) else {
+            continue;
+        };
+        let Ok(seen) = serde_json::from_slice::<Seen>(&text) else {
+            why = "its signature is of the older kind, that does not protect all of it";
+            continue;
+        };
+        why = "it is not as it was when it was signed";
+        let is_same = |wanted: &str, from: &mut dyn Read| -> io::Result<bool> {
+            // Of a longer sum there is no need: it is what Apptainer uses.
+            let Some(wanted) = wanted.strip_prefix("sha256:") else {
+                return Ok(false);
+            };
+            let mut sum = Hashing::new(io::sink());
+            io::copy(from, &mut sum)?;
+            Ok(sum.finish().1.hex() == wanted)
+        };
+        let start = [&head[..45], &head[48..64]].concat();
+        let mut is_good = seen.version == 1
+            && seen.objects.len() == all.len()
+            && is_same(&seen.header.digest, &mut &start[..])?;
+        for part in &all {
+            let number = part.number - first;
+            let one = seen.objects.iter().find(|o| o.relative_id == number);
+            let Some(one) = one.filter(|_| is_good) else {
+                is_good = false;
+                break;
+            };
+            let kind = part.kind.to_le_bytes();
+            let told = [&kind[..], &[1], &number.to_le_bytes(), &part.told].concat();
+            file.seek(SeekFrom::Start(part.offset))?;
+            is_good = is_same(&one.descriptor_digest, &mut &told[..])?
+                && is_same(&one.object_digest, &mut (&mut *file).take(part.size))?;
+        }
+        if is_good {
+            return Ok(());
+        }
+    }
+    Err(why.into())
+}
+
+/// `silobox verify` of one of these files.
+pub fn verify(path: &Path, keys: &[Key]) -> Result<(), Failure> {
+    let shown = path.display();
+    let mut file = File::open(path).map_err(|e| format!("{shown}: {e}"))?;
+    let head = head(&mut file)?.ok_or_else(|| format!("{shown} is not an image of Apptainer"))?;
+    let done = parts(&mut file, &head).and_then(|parts| check(&mut file, &head, &parts, keys));
+    done.map_err(|e| format!("{shown}: {e}").into())
+}
+
 /// Brings the image in a file with this name.
 pub fn load(path: &Path, reference: &Reference) -> Result<(), Failure> {
     let shown = path.display();
     let mut file = File::open(path).map_err(|e| format!("{shown}: {e}"))?;
+    let home = Home::linux()?;
+    let _using = home.using()?;
+    let folder = Temporary::new(&home)?;
+    let keys = trust::keys_of_files()?;
+    if !keys.is_empty() {
+        // Whoever can write in the file is not to change it once it has been checked.
+        let own = folder.0.join("checked.sif");
+        io::copy(&mut file, &mut File::create(&own)?)?;
+        file = File::open(&own)?;
+    }
     let head = head(&mut file)?.ok_or_else(|| format!("{shown} is not an image of Apptainer"))?;
-    let parts = parts(&mut file, &head).map_err(|e| format!("{shown}: {e}"))?;
+    let mut parts = parts(&mut file, &head).map_err(|e| format!("{shown}: {e}"))?;
+    if !keys.is_empty() {
+        check(&mut file, &head, &parts, &keys).map_err(|e| format!("{shown}: {e}"))?;
+        // Anything else could have been added by anybody.
+        let main = parts.iter().find(|p| p.kind == FILES && p.purpose == MAIN);
+        let group = main.map(|p| p.group);
+        parts.retain(|p| Some(p.group) == group);
+    }
     let main = parts.iter().find(|p| p.kind == FILES && p.purpose == MAIN);
     let main = main.ok_or_else(|| format!("{shown} has no files"))?;
-    if main.system == ENCRYPTED {
-        return Err(format!("{shown} is encrypted, which is not supported").into());
-    }
-    if main.system != SQUASH {
+    if !matches!(main.system, SQUASH | LUKS | GOCRYPTFS) {
         return Err(format!("{shown}: its files are not in a squashfs").into());
     }
     if parts.iter().any(|p| p.kind == SIGNATURE) {
-        eprintln!("silobox: {shown} is signed, but its signature is not checked");
+        eprintln!(
+            "silobox: {shown} is signed, and nobody is trusted for it: see `silobox trust add .sif`"
+        );
     }
     if parts
         .iter()
@@ -218,15 +405,22 @@ pub fn load(path: &Path, reference: &Reference) -> Result<(), Failure> {
             given = serde_json::from_value::<RunConfig>(document).ok();
         }
     }
-    let mut squash = Squash::open(file, main.offset, main.size)?;
+    let mut squash = if main.system == SQUASH {
+        Squash::open(file, main.offset, main.size)?
+    } else {
+        eprintln!(
+            "silobox: {shown} is encrypted, but what it has is kept here as it is, for you only"
+        );
+        let plain = folder.0.join("plain");
+        let to = File::create(&plain)?;
+        decrypt(&mut file, main, &parts, &to).map_err(|e| format!("{shown}: {e}"))?;
+        Squash::open(File::open(&plain)?, 0, to.metadata()?.len())?
+    };
     let config = match whole {
         Some(config) => config,
         None => configure(&mut squash, given.unwrap_or_default())?,
     };
 
-    let home = Home::linux()?;
-    let _using = home.using()?;
-    let folder = Temporary::new(&home)?;
     let pack = folder.0.join("layer");
     pipe(
         |to| squash.write_tar(to),
@@ -441,23 +635,9 @@ fn add_own<W: Write + Seek>(
     let mut add = |name: &str, mode: u16, text: &str| {
         to.add_file(&format!("{OWN}{name}"), mode, text.as_bytes())
     };
-    let all = "#!/bin/sh\nfor script in /.singularity.d/env/*.sh; do\n    \
-               [ -f \"$script\" ] && . \"$script\"\ndone\n";
-    add("actions/exec", 0o755, &format!("{all}exec \"$@\"\n"))?;
-    add("actions/run", 0o755, &format!("{all}exec {RUN} \"$@\"\n"))?;
-    add(
-        "actions/start",
-        0o755,
-        &format!("{all}exec /.singularity.d/startscript \"$@\"\n"),
-    )?;
-    let shell = "if [ -x /bin/bash ]; then exec /bin/bash --norc \"$@\"; fi\nexec /bin/sh \"$@\"\n";
-    add("actions/shell", 0o755, &format!("{all}{shell}"))?;
-    add("actions/test", 0o755, &format!("{all}exit 0\n"))?;
-    add("env/10-docker2singularity.sh", 0o755, &variables(config))?;
-    add("env/90-environment.sh", 0o755, "#!/bin/sh\n")?;
-    let script = script(config);
-    add("runscript", 0o755, &script)?;
-    add("startscript", 0o755, &script)?;
+    for (name, text) in scripts(config) {
+        add(&name, 0o755, &text)?;
+    }
     add("Singularity", 0o644, recipe)?;
     let labels = config.labels.clone().unwrap_or_default();
     add(
@@ -478,6 +658,33 @@ fn add_own<W: Write + Seek>(
         }
     }
     Ok(())
+}
+
+/// The scripts that Apptainer runs, for an image that is so. Their names are in [`OWN`].
+pub fn scripts(config: &RunConfig) -> Vec<(String, String)> {
+    let all = "#!/bin/sh\nfor script in /.singularity.d/env/*.sh; do\n    \
+               [ -f \"$script\" ] && . \"$script\"\ndone\n";
+    let shell = "if [ -x /bin/bash ]; then exec /bin/bash --norc \"$@\"; fi\nexec /bin/sh \"$@\"\n";
+    let script = script(config);
+    [
+        ("actions/exec", format!("{all}exec \"$@\"\n")),
+        ("actions/run", format!("{all}exec {RUN} \"$@\"\n")),
+        (
+            "actions/start",
+            format!("{all}exec /.singularity.d/startscript \"$@\"\n"),
+        ),
+        ("actions/shell", format!("{all}{shell}")),
+        (
+            "actions/test",
+            format!("{all}[ ! -x {OWN}test ] || exec {OWN}test \"$@\"\n"),
+        ),
+        ("env/10-docker2singularity.sh", variables(config)),
+        ("env/90-environment.sh", "#!/bin/sh\n".into()),
+        ("runscript", script.clone()),
+        ("startscript", script),
+    ]
+    .map(|(name, text)| (name.to_owned(), text))
+    .into()
 }
 
 /// The script that sets the variables of an image. Those that whoever runs it has given are left alone.
@@ -530,7 +737,7 @@ fn escape(text: &str) -> String {
 }
 
 /// A word for a shell, whatever it has.
-fn quote(word: &str) -> String {
+pub fn quote(word: &str) -> String {
     format!("'{}'", word.replace('\'', r"'\''"))
 }
 

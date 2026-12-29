@@ -58,10 +58,33 @@ jobs:
           sb rm -f one
           New-Item -ItemType Directory context | Out-Null
           'copied' | Set-Content context\file.txt
-          "FROM $image`nCOPY file.txt C:\file.txt`nUSER ContainerAdministrator`nRUN echo made> C:\made.txt`nCMD type C:\file.txt C:\made.txt" | Set-Content context\Dockerfile
+          New-Item -ItemType SymbolicLink context\link.txt -Target file.txt | Out-Null
+          New-Item -ItemType Directory packed\sub | Out-Null
+          'packed' | Set-Content packed\sub\p.txt
+          tar -czf context\pack.tgz -C packed sub
+          @'
+          # escape=`
+          FROM IMAGE AS one
+          USER ContainerAdministrator
+          RUN mkdir C:\src\sub && echo deep> C:\src\sub\deep.txt && mklink C:\src\link.txt sub\deep.txt
+          FROM IMAGE
+          COPY file.txt C:\file.txt
+          USER ContainerAdministrator
+          RUN echo made> C:\made.txt
+          ADD pack.tgz C:\pack\
+          ADD https://raw.githubusercontent.com/PabloSoage/silobox/main/LICENSE C:\web\
+          COPY <<here.txt C:\here\
+          written
+          here.txt
+          COPY link.txt C:\linked.txt
+          COPY --from=one C:\src C:\src
+          CMD type C:\file.txt C:\linked.txt C:\made.txt C:\pack\sub\p.txt C:\here\here.txt C:\src\link.txt & dir C:\src | findstr SYMLINK & findstr GNU C:\web\LICENSE
+          '@.Replace('IMAGE', $image) | Set-Content context\Dockerfile
           sb build -t test context
           $text = (sb run --network none test) -join ' '
-          if ($text -notmatch 'copied' -or $text -notmatch 'made') { throw $text }
+          foreach ($word in 'copied.*copied', 'made', 'packed', 'written', 'deep', 'SYMLINK', 'GNU GENERAL') {
+            if ($text -notmatch $word) { throw "build, $word`: $text" }
+          }
           sb tag test other:1
           sb save -o images.tar test other:1
           sb rmi test other:1
@@ -165,6 +188,16 @@ jobs:
           sb rm -f closed
           Test-Text 'a folder that can be written' ':ro' (sb run --rm --sandbox -v "$pwd\shared:C:\s" $image cmd /c ver 2>&1)
           Test-Text 'a network' '--internal' (sb run --rm --sandbox --network nat $image cmd /c ver 2>&1)
+          sb network create --internal shut | Out-Null
+          # Windows does not let a closed program ping, but it can do the rest.
+          rustc --edition 2024 -O -C target-feature=+crt-static -o shared\meet.exe tests\meet.rs
+          sb run -d --name closed --sandbox --network shut -v "$pwd\shared:C:\s:ro" $image C:\s\meet.exe serve it | Out-Null
+          $there = sb inspect closed | Select-String '"IPAddress": "([\d.]+)"' | ForEach-Object { $_.Matches[0].Groups[1].Value } | Select-Object -First 1
+          $near = "C:\s\meet.exe ask $there & C:\s\meet.exe ask 1.1.1.1 & curl.exe -s -o nul -m 5 https://1.1.1.1/ && echo OUT & echo end"
+          $text = sb run --rm --sandbox --network shut -v "$pwd\shared:C:\s:ro" $image cmd /c $near 2>&1
+          Test-Text 'an internal network' '^\S*it/it\S* \[\]' $text
+          Test-Text 'which has no way out' '^(?!.*OUT).*end$' $text
+          sb rm -f closed; sb network rm shut
           Test-Text 'input' 'a b' ('b', 'a' | sb run --rm -i --sandbox $image sort)
           sb volume rm closed
           Test-Text 'nothing left' '^$' (sb ps -a -q)

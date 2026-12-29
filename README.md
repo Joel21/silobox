@@ -44,7 +44,10 @@ them, nor images for x86-64.
 - **Images**: `pull`, `push`, `tag`, `images`, `history`, `rmi`, with downloads that resume; `login` for private
   registries, with the password kept by the system; `save` and `load` for files that Docker reads too, and those of Podman.
   Files `.sif` of Apptainer and SingularityCE are run as they are, in every system (`silobox run tool.sif`), and `save -o tool.sif`
-  makes them from any image. Encrypted ones are not read, and the signatures of the others are not checked ([test](tests/sif.sh)).
+  makes them from any image ([test](tests/sif.sh)). `trust add .sif --key FILE` only lets in those that somebody with that key has signed, of OpenPGP or
+  PEM, and `verify tool.sif --key FILE` checks one. Encrypted ones are read too, by any user and without anything of the system, with the
+  variables of Apptainer for the key, such as `APPTAINER_ENCRYPTION_PASSPHRASE`; what they have is then kept in your folder of silobox as it
+  is ([test](tests/sif-signed.sh)). silobox does not make signed nor encrypted ones.
   `scan` looks for known flaws (CVE) in what an image has of Alpine, Debian, Ubuntu, Red Hat, Rocky, Alma and openSUSE, and in its packages of
   Python, npm, Java (Maven), Go, and Rust if built with `cargo auditable`. It asks [osv.dev](https://osv.dev), which is told the names and versions of the packages, and only when you run it.
   `--fail-on high` makes a script stop. Of distributions that are no longer looked after nobody tells ([test](tests/scan.sh)).
@@ -151,6 +154,9 @@ them, nor images for x86-64.
   Linux images also `RUN --mount`, here-documents, `ONBUILD`, `ADD` of addresses and archives (gzip,
   bzip2, xz and zstd), and `FROM scratch`. The Dockerfile, or an archive
   with all the files, can also come through the input: `silobox build -t NAME - < FILE`.
+  Definition files of Apptainer are built too, in every system: `silobox build -t tool tool.def`, and `save -o tool.sif` for the image.
+  They start from `docker`, `localimage` or `scratch`, with stages and `{{ values }}`. `%setup` and `%pre` are refused, because they would run in
+  your computer and out of any container ([test](tests/def.sh)).
 - **`compose`**: services that find each other by name, dependencies with conditions, volumes,
   secrets, configs and builds. Tried with projects of
   [awesome-compose](https://github.com/docker/awesome-compose), such as WordPress, Gitea, Django, Spring, ASP.NET, MongoDB with Express, and Elasticsearch with Kibana. What a file asks for and silobox cannot do is refused, or reported and left out.
@@ -184,10 +190,13 @@ programs without a profile make containers without being root, and `doctor` prin
 
 With an older Linux, from 4.18 on, nothing has to be installed, and `run --read-only` makes closed containers, which can
 write in their volumes and in `--tmpfs`, and use the network of the computer. The others are made without namespaces, as on
-Android, and are not closed, as [SECURITY.md](SECURITY.md) says. They need `silobox-guest` beside `silobox`:
-`cargo build --release` in `crates/guest`. `SILOBOX_PLAIN=1` does the same where nobody can have namespaces. That is how it
+Android, and are not closed, as [SECURITY.md](SECURITY.md) says. They need `silobox-guest`: the versions
+that are published have it inside, so `silobox` is the only file to copy; from the source, `cargo build --release` in `crates/guest`, and
+leave it beside `silobox` or say where it is in `SILOBOX_GUEST` when `silobox` is compiled. `SILOBOX_PLAIN=1` does the same where nobody can have namespaces. That is how it
 has been tried in a cluster, without being root: with `--gpus all`, NCCL between the A100 of two nodes goes over InfiniBand
 as fast as outside the containers, 11.6 GB/s.
+Programs of MPI are started as with Apptainer, `srun --mpi=pmix silobox run --mine tool.sif` or with `mpirun` ([test](tests/mpi.sh)). With 32 processes in
+4 nodes of that cluster, that takes 0.8 s, and 4.7 s or more with the SingularityCE 4.2 that is there; messages go at the same speed with both.
 
 Where your folder is in a disk of the network, as in clusters, the first container of an image has it copied to `$TMPDIR` of
 that computer, for the next ones to open its files quickly. `SILOBOX_NEAR` is another place for them, and `0` is none.
@@ -245,28 +254,31 @@ options. Some things differ from Docker:
   but for `/tmp` and its volumes; it has no network, or only internal ones; no capabilities, devices nor way to get more
   rights; and 512 processes at most. `x-sandbox: true` in a Compose file. It is not a virtual machine: the kernel is still
   shared ([test](tests/sandbox.sh), [ways out that are tried](tests/escape.c)). With Windows images it is the same, but that they
-  have no networks at all, and get folders of the computer only with `:ro` ([test](.github/workflows/containers.yml)). Parts of it go alone too: `--read-only`, `--pids-limit` and
+  get folders of the computer only with `:ro`, and Windows does not let them `ping`, though the rest of the network goes ([test](.github/workflows/containers.yml)). Parts of it go alone too: `--read-only`, `--pids-limit` and
   `--security-opt no-new-privileges`, with Linux images. So does `--init`.
 - **`--mine`** is the other end, for programs you do trust and want close: they run as you, in the folder where you are, with
-  your own folder and, on Linux, the network of the computer and the variables of Slurm and MPI. It is what Apptainer does by
+  your own folder and, on Linux, the network, the name and `/dev/shm` of the computer and the variables of Slurm and MPI. It is what Apptainer does by
   itself: `silobox run --mine tool.sif` ([test](tests/mine.sh)).
 - **`--isolation kernel`**, on Linux with an x86-64 processor, goes further: the programs of the container do not reach
   the kernel. Their system calls are served by silobox, with the engine that runs Linux images where there is no Linux, in
-  processes that can hardly do anything. There is still no virtual machine. It takes no devices, graphics cards, programs of
-  32 bits nor `--network host`; pipes, new processes and files in shared folders go slower ([test](tests/linux.sh), with
+  processes that can hardly do anything. There is still no virtual machine. It takes no devices, graphics cards nor programs of
+  32 bits; pipes, new processes and files in shared folders go slower ([test](tests/linux.sh), with
   `ISOLATION=kernel`). It needs the silobox for `x86_64-unknown-linux-musl`, which is the one that is published.
-- **On Linux**, `run` also takes the other `--cap-add`, `--cap-drop`, `--privileged`, `--device`,
-  `--ulimit`, `--shm-size`, `--sysctl`, `--network host` and others of Docker. On Windows they do nothing
-  and it is said. As root it also works, with its files in `/var/lib/silobox`. `--gpus` has been tried with
+- **The options of Docker for Linux**, such as `--ulimit`, `--shm-size`, `--sysctl`, `--cpuset-cpus`, `--cap-add`, `--dns` or
+  `--network host`, are also for Linux images on Windows and macOS. There, `--memory-swap` does nothing and it is said,
+  `--device` is only for USB and serial ports, `--cpuset-cpus` changes on macOS only what programs are told, and with
+  `--network host` programs reach what listens in the computer and the other way, but still see an interface of their own.
+  On Linux, as root it also works, with its files in `/var/lib/silobox`. `--gpus` has been tried with
   NVIDIA, in WSL and, without namespaces, in a cluster.
 - **Linux or Windows.** If an image exists for both, silobox takes the Linux one, unless told
   `--platform windows`.
 - **On macOS**, the same as on Windows holds for Linux images. Limits of memory are looked at every few
   milliseconds, so a program can go over for an instant. Programs that are not position-independent, such as the ones of Go and
   the official Node.js, are translated as they run: calculating in them can go slower, and those of Alpine do not need it.
-- **What a Linux container changes in its files** is saved when it ends. If its `silobox` process is
-  killed, those changes are lost. Those of volumes and folders are not, but for the last ones that no program had
-  asked to have in the disk (`fsync`), as when a Linux computer loses its power.
+- **What a Linux container changes in its files** is saved when it ends and, on Windows, macOS and with `--isolation kernel`, also every few seconds
+  while it runs (from 5 up to a minute or more, if there is much to write). So if all of silobox is killed, or the computer loses its power, only what was
+  changed since the last time is lost. Of volumes and folders, only the last things that no program had
+  asked to have in the disk (`fsync`), as in Linux.
 - **Windows images must match your Windows.** They share the kernel, so silobox picks the variant for your
   version, and an image for a newer Windows does not run.
 - **Shared folders and users.** Images such as Nano Server run as `ContainerUser`, who cannot open
@@ -275,12 +287,11 @@ options. Some things differ from Docker:
 - **In `-v`, a bare name is a volume** and a folder needs a path: `-v data:C:\data`,
   `-v .\code:C:\src:ro`.
 - **`volume create`** takes `--label`, and `-o type=none -o o=bind -o device=FOLDER` for a volume whose files are in
-  another folder, also in `compose` (`driver_opts`). That folder outlives the volume, and it does not start with what the
-  image has there. Volumes of other kinds, as NFS, are refused: mount them in the computer and give their folder.
+  another folder, also in `compose` (`driver_opts`). That folder outlives the volume. If it is empty, it starts with what a
+  Linux image has there. Volumes of other kinds, as NFS, are refused: mount them in the computer and give their folder.
 - **Published ports** open on every address of the computer. For Linux images, `-p 127.0.0.1:8080:80`
   opens one only there.
 - **`--cpus` is approximate** below one processor: Windows may give less than what is asked.
-- **In Windows images, `COPY` does not follow links**, and `ADD` neither downloads nor unpacks.
 - **Over SSH**, on Windows, Linux containers work as in a window, also with `--gpus`.
 
 Linux images and containers are kept in `%LOCALAPPDATA%\silobox`, and Windows ones in

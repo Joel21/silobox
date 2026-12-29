@@ -324,6 +324,9 @@ pub struct Ended {
 
 /// The file with what the container has changed: the last one that is whole.
 pub fn changes(container: &Path) -> (Option<PathBuf>, PathBuf) {
+    if let Err(e) = silobox_engine_linux::recover(container) {
+        eprintln!("silobox: what the container changed before it was killed is lost: {e}");
+    }
     let number = |path: &PathBuf| -> Option<u64> { path.file_stem()?.to_str()?.parse().ok() };
     let mut all: Vec<_> = fs::read_dir(container)
         .into_iter()
@@ -383,7 +386,7 @@ impl Session<'_> {
             target: folder.container_path.clone(),
             read_only: folder.read_only,
             // The volumes of silobox start with what the image has there, as with Docker.
-            fill: self.home.is_volume(Path::new(&folder.host_path)),
+            fill: self.home.is_of_volume(Path::new(&folder.host_path)),
             alone: alone && self.home.is_volume(Path::new(&folder.host_path)),
         });
         let folders = folders.collect();

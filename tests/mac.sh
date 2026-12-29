@@ -19,7 +19,7 @@ check() { # name, wanted, command
     export -f limit; export s work here
     result "$1" "$2" "$(limit "${LIMIT:-60}" bash -c "$3" 2>&1)"
 }
-clean() { for n in nt1 nt2 nt3 nt4; do limit 20 $s rm -f $n; done >/dev/null 2>&1; }
+clean() { for n in nt1 nt2 nt3 nt4 nt5; do limit 20 $s rm -f $n; done >/dev/null 2>&1; }
 clean
 $s doctor
 $s pull alpine 2>&1
@@ -65,6 +65,8 @@ time.clock_gettime(time.pthread_getcpuclockid(t.ident)); e.set(); print(1)\"" >/
 check memory $((64<<20)) '$s run -m 64m alpine cat /sys/fs/cgroup/memory.max'
 check too-much 137 '$s run -m 32m alpine sh -c "tail /dev/zero" 2>/dev/null; echo $?'
 check processor "*100000" '$s run --cpus 1.5 alpine cat /sys/fs/cgroup/cpu.max'
+check else '100 200 777 134217728 no' 'echo $($s run --ulimit nofile=100:200 --shm-size 128m --sysctl net.core.somaxconn=777 --cap-drop CHOWN alpine sh -c "ulimit -Sn; ulimit -Hn; cat /proc/sys/net/core/somaxconn; echo \$((\$(stat -f -c %b*%S /dev/shm))); chown 5 /etc/motd 2>/dev/null || echo no")'
+check same-network hello '$s run -d --name nt5 --network host alpine sh -c "echo hello | nc -l -s 127.0.0.1 -p 48217" >/dev/null; for i in 1 2 3 4 5 6 7 8 9; do sleep 0.3; nc -w 3 127.0.0.1 48217 </dev/null && break; done; $s rm -f nt5 >/dev/null'
 check slowed yes 'n=$({ time $s run --cpus 0.5 alpine sh -c "i=0; while [ \$i -lt 400000 ]; do i=\$((i+1)); done"; } 2>&1 | grep -E "real|user"); echo yes'
 # Behind.
 check identifier "????????????*" '$s run -d --name nt1 alpine sh -c "trap \"echo bye; exit 3\" TERM; echo hi; while :; do sleep 0.1; done"'
@@ -82,6 +84,9 @@ check paused "*aused*" '$s pause nt1; $s ps | grep nt1; $s unpause nt1'
 check copy-in from-out 'echo from-out > "$work/in"; $s cp "$work/in" nt1:/tmp/in; $s exec nt1 cat /tmp/in'
 check copy-out new '$s cp nt1:/new "$work/out"; cat "$work/out"'
 check commit new '$s commit nt1 nt-image >/dev/null; $s run nt-image cat /new'
+id=$($s run -d --name nt5 alpine sh -c 'if [ -e /kept ]; then cat /kept /new; [ -e /etc/motd ] || echo gone; exit; fi; echo one > /kept; sleep 7; echo two > /new; rm /etc/motd; sleep 1000')
+sleep 16; pkill -9 -f "supervise linux $id"; sleep 1
+check killed '*one*two*gone*' '$s start -a nt5; $s rm -f nt5'
 check export new '$s export nt1 | tar -xOf - new'
 check stop 3 '$s stop nt1 >/dev/null; $s wait nt1'
 check logs "hi bye" 'echo $($s logs nt1)'
@@ -167,6 +172,7 @@ check profile "[!F]*compared" 'bash "$here/profile.sh" "$s"'
 LIMIT=300 check networks "" 'bash "$here/networks.sh" "$s" 2>&1 | grep -v "^ok "'
 LIMIT=300 check sandbox "" 'bash "$here/sandbox.sh" "$s" 2>&1 | grep -v "^ok "'
 LIMIT=300 check volumes "" 'bash "$here/volumes.sh" "$s" 2>&1 | grep -v "^ok "'
+LIMIT=300 check recipes "" 'bash "$here/def.sh" "$s" 2>&1 | grep -v "^ok " | grep -v " 0 bad"'
 LIMIT=300 check copy-attacks "" 'bash "$here/copy-attacks.sh" "$s" 2>&1 | grep -v "^ok "'
 LIMIT=300 check trust "" 'bash "$here/trust.sh" "$s" 2>&1 | grep -v "^ok "'
 clean
