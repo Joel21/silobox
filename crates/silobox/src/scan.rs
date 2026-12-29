@@ -8,6 +8,7 @@ use silobox_oci::{Flaw, Package, Severity};
 
 use crate::arguments::Options;
 use crate::home::Home;
+use crate::made_of::{self, Part};
 use crate::manage::{print_line, table};
 use crate::{Failure, rpm};
 
@@ -21,19 +22,20 @@ const GO: &[u8] = b"\xff Go buildinf:";
 #[derive(Default)]
 pub struct Found {
     texts: BTreeMap<String, Vec<u8>>,
-    go: BTreeMap<String, Vec<(String, String)>>,
+    programs: BTreeMap<String, Vec<Part>>,
+    /// Archives of Java that do not say what they are.
+    silent: BTreeMap<String, usize>,
 }
 
 const RELEASES: [&str; 2] = ["etc/os-release", "usr/lib/os-release"];
 const APK: [&str; 2] = ["lib/apk/db/installed", "usr/lib/apk/db/installed"];
 const DPKG: &str = "var/lib/dpkg/status";
-const RPM: [&str; 2] = [
+const RPM: [&str; 6] = [
     "var/lib/rpm/rpmdb.sqlite",
     "usr/lib/sysimage/rpm/rpmdb.sqlite",
-];
-/// Those of before, that are not understood.
-const OLD_RPM: [&str; 3] = [
+    // Those of before `SQLite`, and of SUSE.
     "var/lib/rpm/Packages",
+    "usr/lib/sysimage/rpm/Packages",
     "var/lib/rpm/Packages.db",
     "usr/lib/sysimage/rpm/Packages.db",
 ];
@@ -61,7 +63,8 @@ impl Found {
     pub fn add(&mut self, layer: impl Read) -> Result<(), Failure> {
         let mut archive = tar::Archive::new(layer);
         // What a layer takes away is of those below, wherever it says it.
-        let (mut texts, mut go) = (BTreeMap::new(), BTreeMap::new());
+        let (mut texts, mut programs) = (BTreeMap::new(), BTreeMap::new());
+        let mut silent = BTreeMap::new();
         for entry in archive.entries()? {
             let entry = entry?;
             let bytes = entry.path_bytes().into_owned();
@@ -95,24 +98,32 @@ impl Found {
                 let mut text = Vec::new();
                 entry.take(MOST).read_to_end(&mut text)?;
                 texts.insert(path, text);
-            } else if may_run {
-                let made_of = go_modules(entry.take(MOST))?;
-                if !made_of.is_empty() {
-                    go.insert(path, made_of);
+            } else if made_of::is_java(&path) {
+                let mut bytes = Vec::new();
+                entry.take(MOST).read_to_end(&mut bytes)?;
+                let (parts, others) = made_of::of_java(&bytes, MOST);
+                if others > 0 {
+                    silent.insert(path.clone(), others);
                 }
-            } else if OLD_RPM.contains(&path.as_str()) {
-                texts.insert(path, Vec::new());
+                programs.insert(path, parts);
+            } else if may_run {
+                let parts = program(entry.take(MOST))?;
+                if !parts.is_empty() {
+                    programs.insert(path, parts);
+                }
             }
         }
         self.texts.extend(texts);
-        self.go.extend(go);
+        self.programs.extend(programs);
+        self.silent.extend(silent);
         Ok(())
     }
 
     fn forget(&mut self, folder: &str, file: Option<&str>) {
         let stays = |path: &String| !path.starts_with(folder) && Some(path.as_str()) != file;
         self.texts.retain(|path, _| stays(path));
-        self.go.retain(|path, _| stays(path));
+        self.programs.retain(|path, _| stays(path));
+        self.silent.retain(|path, _| stays(path));
     }
 
     /// The packages that there are, and what could not be looked at.
@@ -150,8 +161,6 @@ impl Found {
                     Some(all) => of_system.extend(all.into_iter().map(|p| (p.name, p.version))),
                     None => unknown.push(format!("{path} is not understood")),
                 }
-            } else if OLD_RPM.contains(&path.as_str()) {
-                unknown.push(format!("{path} is of an RPM from before SQLite"));
             } else if path.ends_with(".dist-info/METADATA") {
                 let text = String::from_utf8_lossy(bytes);
                 let head = text.split("\n\n").next().unwrap_or_default();
@@ -174,8 +183,14 @@ impl Found {
                 of_system.len()
             )),
         }
-        for (name, version) in self.go.values().flatten() {
-            add("Go", name, version);
+        for (ecosystem, name, version) in self.programs.values().flatten() {
+            add(ecosystem, name, version);
+        }
+        let silent: usize = self.silent.values().sum();
+        if silent > 0 {
+            unknown.push(format!(
+                "{silent} archives of Java do not say what they are"
+            ));
         }
         (out, unknown)
     }
@@ -191,6 +206,7 @@ fn ecosystem(id: &str, version: &str, whole: Option<&str>) -> Option<String> {
         "debian" if !first.is_empty() => format!("Debian:{first}"),
         "ubuntu" if is_long => format!("Ubuntu:{version}:LTS"),
         "ubuntu" => format!("Ubuntu:{version}"),
+        "rhel" if !first.is_empty() => format!("Red Hat:{version}"),
         "rocky" => format!("Rocky Linux:{first}"),
         "almalinux" => format!("AlmaLinux:{first}"),
         "opensuse-leap" => format!("openSUSE:Leap {version}"),
@@ -242,17 +258,24 @@ fn dpkg(text: &str) -> Vec<(String, String)> {
     text.split("\n\n").filter_map(one).collect()
 }
 
-/// What a program of Go is made of, if it is one: its modules, and the version of Go.
-fn go_modules(mut file: impl Read) -> Result<Vec<(String, String)>, Failure> {
+/// What a program is made of, if it is one of Go or of Rust and says it.
+fn program(mut file: impl Read) -> Result<Vec<Part>, Failure> {
     let mut start = [0; 4];
     if file.read_exact(&mut start).is_err() || start != *b"\x7fELF" {
         return Ok(Vec::new());
     }
-    let mut bytes = Vec::new();
+    let mut bytes = start.to_vec();
     file.read_to_end(&mut bytes)?;
-    Ok(go_info(&bytes).unwrap_or_default())
+    if let Some(parts) = made_of::of_rust(&bytes, MOST) {
+        return Ok(parts);
+    }
+    let modules = go_info(&bytes).unwrap_or_default().into_iter();
+    Ok(modules
+        .map(|(name, version)| ("Go", name, version))
+        .collect())
 }
 
+/// The modules of a program of Go, and the version of Go.
 fn go_info(bytes: &[u8]) -> Option<Vec<(String, String)>> {
     let at = find(bytes, GO)?;
     let head = bytes.get(at..)?;
@@ -363,7 +386,7 @@ pub fn scan(arguments: &[String]) -> Result<bool, Failure> {
     home.read_layers(&image.manifest.layers, |layer| found.add(layer))?;
     let (packages, unknown) = found.packages();
     for what in &unknown {
-        eprintln!("silobox: {what}, so it has not been looked at");
+        eprintln!("silobox: {what}, so that has not been looked at");
     }
     if options.has("--packages") {
         if options.has("--json") {

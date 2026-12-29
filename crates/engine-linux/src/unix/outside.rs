@@ -1,10 +1,15 @@
 //! What the guard asks macOS about the network.
 
-use std::io::ErrorKind;
-use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
-use std::os::fd::FromRawFd;
-use std::sync::atomic::{AtomicU16, Ordering};
-use std::time::{Duration, Instant};
+use std::net::Ipv4Addr;
+use std::time::Duration;
+#[cfg(target_os = "macos")]
+use std::{
+    io::ErrorKind,
+    net::{SocketAddr, UdpSocket},
+    os::fd::FromRawFd,
+    sync::atomic::{AtomicU16, Ordering},
+    time::Instant,
+};
 
 use crate::errno::Errno;
 use crate::near;
@@ -17,19 +22,30 @@ const PATIENCE: Duration = Duration::from_secs(5);
 
 /// The servers of names that this computer uses.
 pub fn name_servers() -> Vec<String> {
-    let text = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
-    let all = text.lines().filter_map(|line| {
-        let server = line.strip_prefix("nameserver")?.trim();
-        match server.parse().ok()? {
-            // One in this same computer.
-            std::net::IpAddr::V4(ip) if ip.is_loopback() => Some(HOST.to_string()),
-            std::net::IpAddr::V6(ip) if ip.is_loopback() => Some(HOST.to_string()),
-            _ => Some(server.to_owned()),
+    let read = |path| std::fs::read_to_string(path).unwrap_or_default();
+    let own = read("/etc/resolv.conf");
+    // One that is only of this computer, such as that of systemd, cannot be reached from a container. It
+    // leaves there the ones that it asks.
+    for text in [&own, &read("/run/systemd/resolve/resolv.conf")] {
+        let mut all = servers(text);
+        all.retain(|server| !server.is_loopback());
+        if !all.is_empty() {
+            return all.iter().map(ToString::to_string).collect();
         }
-    });
-    all.collect()
+    }
+    match servers(&own)[..] {
+        [] => Vec::new(),
+        _ => vec![HOST.to_string()],
+    }
 }
 
+fn servers(text: &str) -> Vec<std::net::IpAddr> {
+    let all = text.lines().filter_map(|l| l.strip_prefix("nameserver"));
+    all.filter_map(|server| server.trim().parse().ok())
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
 /// The sum that messages have, for whoever gets them to know that they are right.
 fn sum(bytes: &[u8]) -> u16 {
     let words = bytes
@@ -52,6 +68,14 @@ pub fn echo(to: Ipv4Addr, hops: u8, data: &[u8]) -> Result<Echoed, Errno> {
             hops: 64,
         });
     }
+    #[cfg(target_os = "linux")]
+    return crate::ping::echo(to, hops, data, PATIENCE);
+    #[cfg(target_os = "macos")]
+    ask(to, hops, data)
+}
+
+#[cfg(target_os = "macos")]
+fn ask(to: Ipv4Addr, hops: u8, data: &[u8]) -> Result<Echoed, Errno> {
     static LAST: AtomicU16 = AtomicU16::new(0);
     // Only the ones of this program are told from others by it.
     let mark = [

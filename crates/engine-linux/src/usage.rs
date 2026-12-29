@@ -7,8 +7,11 @@ use crate::calls::Structure;
 
 #[cfg_attr(windows, path = "windows/spent.rs")]
 #[cfg_attr(target_os = "macos", path = "mac/spent.rs")]
+#[cfg_attr(target_os = "linux", path = "linux/spent.rs")]
 mod spent;
 
+#[cfg(target_os = "linux")]
+pub use spent::of as of_process;
 #[cfg(target_os = "macos")]
 pub use spent::{ask, ticks};
 pub use spent::{of_this, of_thread};

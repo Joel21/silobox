@@ -25,7 +25,7 @@ try() { # name, lines of the Dockerfile after FROM
 }
 # What is good does arrive, or the rest would say nothing.
 printf 'FROM alpine\nCOPY good sub/good /got/\n' > "$folder/in/Dockerfile"; "$s" build -q -t bad "$here/in" >/dev/null 2>&1
-[ "$("$s" run --rm bad cat /got/good)" = fine ] && echo 'ok   what is inside arrives' || { echo 'FAIL what is inside arrives'; failed=1; }
+[ "$(MSYS_NO_PATHCONV=1 "$s" run --rm bad cat /got/good)" = fine ] && echo 'ok   what is inside arrives' || { echo 'FAIL what is inside arrives'; failed=1; }
 try 'a link to a file' 'COPY link /got'
 try 'a relative one' 'COPY near /got'
 try 'a link to a folder' 'COPY folder /got/'
@@ -78,7 +78,33 @@ refused 'a download' built "ADD --checksum=sha256:$sum $at/x /got/"
 refused 'with another sum' 'not --checksum' "ADD --checksum=sha256:${sum//[0-9]/a} $at/x /got/"
 refused 'a sum of files' 'only one address' "ADD --checksum=sha256:$sum good /got/"
 refused 'a name that goes up' 'no name of a file' "ADD $at/x/.. /got/"
-refused 'a repository' 'repositories of git' "ADD $at/x.git /got/"
-refused 'the disk as an address' 'repositories of git' "ADD file://$here/secret /got/"
+refused 'a repository that is not there' '404' "ADD $at/x.git /got/"
+refused 'the disk as an address' 'only addresses of http' "ADD file://$here/secret /got/"
+refused 'the disk as a repository' 'only addresses of http' "ADD file://$here/x.git /got/"
 kill $web 2>/dev/null
+# Repositories of git, that are cloned in a container.
+hello=https://github.com/octocat/Hello-World.git commit=7fd1a60b01f91b314f59955a4e4d4e80d8edf11d
+refused 'a repository' built "ADD --checksum=$commit $hello /got/\nRUN grep Hello /got/README && ! test -e /got/.git"
+refused 'a branch, with what git keeps' built "ADD --keep-git-dir=true $hello#test /got/\nRUN test -d /got/.git && test -e /got/CONTRIBUTING.md"
+refused 'another commit' 'not --checksum' "ADD --checksum=${commit//[0-9]/a} $hello /got/"
+refused 'a branch that is not' 'no branch' "ADD $hello#nothing /got/"
+refused 'above the repository' 'cannot have' "ADD $hello#:../etc /got/"
+# All the files of a build in a repository.
+seen=$("$s" build -q -t ex -f ../secret "$hello" 2>&1); case $seen in *'not in what has come'*) echo 'ok   a Dockerfile above the repository' ;; *) echo "FAIL a Dockerfile above the repository: $seen"; failed=1 ;; esac
+case $(uname -m) in aarch64|arm64) own=arm64v8 ;; *) own=amd64 ;; esac
+seen=$("$s" build -q -t ex https://github.com/docker-library/hello-world.git#master:$own 2>&1) && [ "$("$s" run --rm ex | grep -c 'Hello from Docker')" = 1 ] && echo 'ok   a build in a repository' || { echo "FAIL a build in a repository: $seen"; failed=1; }
+# Names in an image that lead somewhere else in this computer, when it has to have its files.
+deep='..\..\..\..\..\..\..\..\..\..\..\'; there=$(cygpath -w "$folder/outside" 2>/dev/null || echo "$folder/outside")
+for name in "d/e\\$deep${there#?:\\}\\new" "d/$there\\new"; do
+    "$(command -v python || command -v python3)" "$(dirname "$0")/evil.py" "$here/evil.tar" "$name"; "$s" load -i "$here/evil.tar" >/dev/null
+    refused 'an image that is asked for a folder' built 'RUN --mount=from=evil:1,source=/d,target=/x test "$(cat /x/ok)" = ok'
+done
+"$s" rmi -f evil:1 >/dev/null 2>&1
+# The files of images that Docker wrote before version 25, which are the ones of Podman too.
+evil() { OLD=$1 "$(command -v python || command -v python3)" "$(dirname "$0")/evil.py" "$here/evil.tar"; "$s" load -q -i "$here/evil.tar" 2>&1; }
+case "$(evil 1)" in *evil:1*) echo 'ok   an image as they were before' ;; *) echo 'FAIL an image as they were before'; failed=1 ;; esac
+refused 'and it has its files' built 'RUN --mount=from=evil:1,source=/d,target=/x test "$(cat /x/ok)" = ok'
+"$s" rmi -f evil:1 >/dev/null 2>&1
+case "$(evil 2)" in *"not the ones of the image"*) echo 'ok   a layer that is not its own' ;; *) echo 'FAIL a layer that is not its own'; failed=1 ;; esac
+[ ! -e "$folder/outside/new" ] && echo 'ok   an image writes nothing outside' || { echo 'FAIL an image writes nothing outside'; failed=1; }
 exit $failed

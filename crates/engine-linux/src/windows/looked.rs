@@ -209,7 +209,7 @@ fn serve_narrow([request, number, address, data, ..]: [u64; 6]) -> Option<Answer
     const SHORT_DEBUG: u64 = 252;
     let thread = number as u32;
     let place = |at: u64| match at {
-        _ if at % 4 != 0 => Err(Errno::IO),
+        _ if !at.is_multiple_of(4) => Err(Errno::IO),
         SHORT_DEBUG.. => Ok(DEBUG + (at - SHORT_DEBUG) * 2),
         _ => Err(Errno::IO),
     };
@@ -385,7 +385,7 @@ pub fn call_info(stop: &Stop) -> Vec<u8> {
 }
 
 fn user_word(traced: &Traced, at: u64) -> Result<u64, Errno> {
-    if at % 8 != 0 || at >= USER {
+    if !at.is_multiple_of(8) || at >= USER {
         return Err(Errno::IO);
     }
     let stop = traced.stop.as_ref().ok_or(Errno::SRCH)?;
@@ -398,7 +398,7 @@ fn user_word(traced: &Traced, at: u64) -> Result<u64, Errno> {
 
 fn set_user_word(k: &mut Kernel, number: u32, at: u64, value: u64) -> Answer {
     let (process, traced) = stopped(k, number)?;
-    if at % 8 != 0 || at >= USER {
+    if !at.is_multiple_of(8) || at >= USER {
         return Err(Errno::IO);
     }
     let i = (at / 8) as usize;
@@ -631,8 +631,14 @@ pub fn explain(state: &mut State, mut info: Info) -> Wrong {
     let at = state.words[PC];
     match (info.signal, info.code) {
         (TRAP, STEPPED) => {
+            #[cfg(target_os = "linux")]
+            let mut goes_on = false;
             let (is_detour, steps) = kernel(|k| {
                 me(k, |p| {
+                    #[cfg(target_os = "linux")]
+                    if let Some(found) = trace::watches::look(p, at) {
+                        (info.value, goes_on) = (found, true);
+                    }
                     let is_detour = p.memory.is_detour(at);
                     let thread = processes::split(p).0;
                     if info.value & 15 != 0
@@ -648,6 +654,8 @@ pub fn explain(state: &mut State, mut info: Info) -> Wrong {
             if is_break {
                 info.code = 4;
             } else if is_detour || !steps {
+                #[cfg(target_os = "linux")]
+                let steps = steps || goes_on;
                 set_step(state, steps);
                 return Wrong::Nothing;
             }

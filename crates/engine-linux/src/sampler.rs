@@ -20,6 +20,7 @@ use crate::wire;
 
 #[cfg_attr(windows, path = "windows/probe.rs")]
 #[cfg_attr(target_os = "macos", path = "mac/probe.rs")]
+#[cfg_attr(target_os = "linux", path = "linux/probe.rs")]
 mod probe;
 
 use probe::Probe;
@@ -198,7 +199,7 @@ struct Looker {
 /// Looks until it is time to end, and tells what it has seen.
 fn look(rate: u32, time: Option<Duration>, session: &Session) -> Result<Profile, String> {
     let mut it = Looker {
-        collector: Collector::new(rate),
+        collector: Collector::new(rate, crate::proc::processors()),
         known: HashMap::new(),
         probes: HashMap::new(),
         used: HashMap::new(),

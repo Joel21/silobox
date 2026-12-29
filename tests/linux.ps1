@@ -253,7 +253,7 @@ def trapped():
 print(child(answers), child(killed), child(threads), child(user), child(strict), child(endless), child(trapped))
 "@
     $forbid | Set-Content "$folder\forbid.py" -Encoding utf8NoBOM
-    Test 'filters of calls' '(^| )40 -31 5 13 -9 22 72$' ((sb run --rm -v "${folder}:/s" python:3.12-alpine timeout 20 python /s/forbid.py) -join ' ')
+    Test 'filters of calls' '(^| )40 -31 5 13 -9 22 72$' ((sb run --rm --cap-add SYS_ADMIN -v "${folder}:/s" python:3.12-alpine timeout 20 python /s/forbid.py) -join ' ')
 
     Test 'a descriptor without a path' '^12 640$' ((sb run --rm python:3.12-alpine python -c "import os,ctypes; f=os.open('/x',os.O_CREAT); c=ctypes.CDLL(None); c.fchownat(f,b'',12,-1,0x1000); os.chmod(f,0o640); s=os.fstat(f); print(s.st_uid,oct(s.st_mode)[-3:])") -join ' ')
     Test 'what is about a process is of its user' '^1000 -17$' ((sb run --rm -u 1000 alpine sh -c 'cd /proc/self; echo -17 > oom_score_adj; echo $(stat -c %u status) $(cat oom_score_adj)') -join ' ')
@@ -344,6 +344,20 @@ print(seen > 25, good)
     Test 'files that grow and have holes' '^good$' $text
     $text = sb run --rm -v "$PSScriptRoot\leftovers.c:/l.c:ro" alpine sh -c 'apk add -q gcc musl-dev && gcc -O1 -o /l /l.c && /l'
     Test 'nothing left by other programs' '^nothing left$' $text
+    $text = sb run --rm -v "$PSScriptRoot\kills.sh:/k.sh:ro" alpine sh /k.sh
+    Test 'programs ended while they make others' '^still running: 0$' ($text | Select-Object -Last 1)
+    # The first program, as if it had another one before: with no signal of its own, and nothing left.
+    $left = foreach ($first in @(), @('--init')) {
+        sb run -d --name test-init @first alpine sh -c '(sleep 0.2 &); exec sleep 60' | Out-Null
+        Start-Sleep -Milliseconds 700
+        sb exec test-init sh -c 'ps | grep -c "\[sleep\]"'
+        sb rm -f test-init | Out-Null
+    }
+    Test 'init' '^1 0$' "$left"
+    sb run --rm --init alpine sh -c '(sleep 0.3; kill 1) & sleep 5; echo not ended' | Out-Null
+    Test 'init and a signal' '^143$' $LASTEXITCODE
+    $where = 1..2 | ForEach-Object { (sb run --rm alpine grep -E 'stack|heap|busybox' /proc/self/maps) -replace '-.*' }
+    Test 'programs are never in the same place' '^0$' @($where | Group-Object | Where-Object Count -gt 1).Count
     $text = sb run --rm -v "$PSScriptRoot\overflow.c:/overflow.c:ro" alpine sh -c 'apk add -q gcc musl-dev && gcc -O1 -pthread -o /overflow /overflow.c && /overflow'
     Test 'a stack that overflows' 'recovered 3 times the child, 3 the threads, 12 without a handler, signal 11$' ($text -join ' ')
     $text = sb run --rm -v "$PSScriptRoot\forks.c:/f.c:ro" alpine sh -c 'apk add -q gcc musl-dev && gcc -O2 -o /f /f.c && /f'

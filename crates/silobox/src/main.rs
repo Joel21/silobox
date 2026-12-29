@@ -22,6 +22,7 @@ mod describe;
 mod distro;
 mod dockerfile;
 mod events;
+mod git;
 mod given;
 mod gzip;
 mod hardware;
@@ -29,6 +30,7 @@ mod home;
 mod lan;
 mod linux;
 mod log;
+mod made_of;
 mod manage;
 mod more;
 mod networks;
@@ -220,6 +222,11 @@ with the same exit code.
                        rights, files that cannot change but in /tmp and volumes,
                        no network but internal ones, 512 processes and, in Linux,
                        fewer calls to its kernel. Say how much memory with -m
+  --isolation kernel   Its programs do not reach the kernel of this computer: silobox
+                       serves their system calls. Slower. In Windows and macOS it
+                       is always so (Linux images)
+  --init               Its first program ends with the signals that end any other,
+                       and what others leave is taken care of (Linux images)
   --read-only          Nobody can change its files, but for volumes and --tmpfs
   --pids-limit N       The most processes it may have, counting their threads
   --security-opt no-new-privileges
@@ -258,8 +265,6 @@ Only when silobox runs in Linux:
                        not the one of this computer, if you are not
   --security-opt seccomp=unconfined
                        Let it ask its kernel for anything
-  --init               Put a small program first, that ends well and takes care
-                       of what others leave
   --device PATH[:PATH] Give it a device of this computer, or a folder of them
   --hardware KIND[=NAME,...]
                        Give it all that there is of a kind, or only some: fpga,
@@ -723,10 +728,11 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
         }
         "load" => {
             // -i, as in Docker, or the file alone.
-            let options = Options::parse(rest, &[], &["-i"])?;
+            let options = Options::parse(rest, &["-q", "--quiet"], &["-i", "--input"])?;
             let names = options.names(0..=1)?;
             let file = options
                 .value("-i")
+                .or(options.value("--input"))
                 .or(names.first().map(String::as_str))
                 .ok_or_else(|| UsageError("load needs a file".into()))?;
             for name in Home::load(file.as_ref())? {
@@ -773,10 +779,13 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
             Home::list_images(&Home::all()?, options.has("-q"), options.value("--format"))?;
         }
         "rmi" => {
-            let options = Options::parse(rest, &[], &[])?;
+            // Images are never kept because of a container, so all that -f does is to let them be missing.
+            let options = Options::parse(rest, &["-f", "--force"], &[])?;
+            let is_forced = options.has("-f") || options.has("--force");
             let names = options.names(1..=usize::MAX)?;
-            each(names, |name| {
-                Home::having_image(&name.parse()?)?.remove_image(name)
+            each(names, |name| match Home::having_image(&name.parse()?) {
+                Err(_) if is_forced => Ok(()),
+                home => home?.remove_image(name),
             })?;
         }
         "trust" => trust::trust(rest)?,

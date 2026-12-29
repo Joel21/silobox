@@ -687,7 +687,7 @@ pub fn load(
     } = placed;
     let own_entry = base.wrapping_add(elf.entry);
     // The end is left free: Windows reads a bit past the stack when there is an exception.
-    let mut top = bottom + STACK - 256;
+    let mut top = bottom + STACK - 256 - memory.stack_gap();
     let mut push = |bytes: &[u8]| -> Result<u64, Errno> {
         top -= bytes.len() as u64;
         if top < bottom + STACK / 4 {
@@ -775,7 +775,7 @@ pub fn load(
 }
 
 /// Makes a library with functions that need nothing: their names and their code.
-#[cfg_attr(target_os = "macos", expect(dead_code, reason = "only for Windows"))]
+#[cfg_attr(unix, expect(dead_code, reason = "only for Windows"))]
 pub fn library(name: &str, functions: &[(String, Vec<u8>)]) -> Vec<u8> {
     const NAMES: usize = 24;
     let page = PAGE as usize;

@@ -24,7 +24,10 @@ impl Call<'_> {
             // overlayfs
             0x794c_7630
         };
-        let blocks = 1_u64 << 28;
+        let blocks = match self.tree.shared_size {
+            Some(size) if kind == 0x0102_1994 => size.div_ceil(PAGE),
+            _ => 1_u64 << 28,
+        };
         let out = Structure::default().u64(kind).u64(PAGE).u64(blocks);
         let out = out
             .u64(blocks / 2)
@@ -48,7 +51,17 @@ impl Call<'_> {
             self.tree.ready_to_write(id)?;
         }
         let start = self.files.place(self.tree, from, 1)?;
-        let mut buffer = vec![0; (count as usize).min(256 << 10)];
+        // Only what is left, as this is done with all the others waiting.
+        let most = match self.files.what(from)? {
+            What::Node(id) => match &self.tree.node(id).kind {
+                Kind::File(contents) => contents.size().saturating_sub(place.unwrap_or(start)),
+                _ => count,
+            },
+            What::Text(..) | What::Memory(_) => count,
+            // Linux wants something where it can go back. Programs then copy by themselves.
+            _ => return Err(Errno::INVAL),
+        };
+        let mut buffer = vec![0; count.min(most).min(256 << 10) as usize];
         let size = self.files.read(self.tree, from, &mut buffer, place)?;
         let bytes = &buffer[..size as usize];
         let sent = if matches!(self.files.what(to)?, What::Socket(_)) {

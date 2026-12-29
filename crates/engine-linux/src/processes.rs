@@ -22,12 +22,12 @@ use crate::timers::Timers;
 use crate::trace::{self, Moment, Seen};
 use crate::tree::{Kind, ROOT, Tree};
 use crate::usage::{Spent, Usage};
-use crate::users::RUN;
-use crate::users::User;
+use crate::users::{RUN, User, right};
 use crate::{Answer, elf, files, filters, futex, proc, rewrite, thread, usage};
 
 #[cfg_attr(windows, path = "windows/body.rs")]
 #[cfg_attr(target_os = "macos", path = "mac/body.rs")]
+#[cfg_attr(target_os = "linux", path = "linux/body.rs")]
 pub mod body;
 
 pub use body::{be_watched, sleep_until};
@@ -221,7 +221,7 @@ const NEW_NUMBERS: u64 = 0x2000_0000;
 
 /// Whether this process may ask for them.
 fn may_have_spaces(k: &mut Kernel) -> bool {
-    k.tree.may_mount && me(k, |p| p.user.effective.0 == 0)
+    me(k, |p| p.user.has(right::ALL))
 }
 
 /// Says which process this one runs from now on.
@@ -234,7 +234,12 @@ pub fn set_current(process: u32) {
     EVENT.set(SLOT.load(Ordering::Relaxed));
 }
 
-/// Says which slot this process has.
+/// The slot that this process has.
+pub fn slot() -> usize {
+    SLOT.load(Ordering::Relaxed)
+}
+
+/// Says which one it is.
 pub fn set_slot(slot: usize) {
     SLOT.store(slot, Ordering::Relaxed);
 }
@@ -389,10 +394,10 @@ fn copy_between(writes: bool, a: [u64; 6]) -> Answer {
         if sizes.is_none_or(|n| n > i64::MAX as u64) {
             return Err(Errno::INVAL);
         }
-        let user = me(k, |p| p.user.effective.0);
+        let (user, may) = me(k, |p| (p.user.effective.0, p.user.has(right::LOOK)));
         let other = k.processes.get(&number).filter(|p| p.ended.is_none());
         let other = other.ok_or(Errno::SRCH)?;
-        if user != 0 && user != other.user.real.0 {
+        if user != other.user.real.0 && !may {
             return Err(Errno::PERM);
         }
         let slot = other.slot;
@@ -469,7 +474,10 @@ fn take_worker(kept: Option<u64>) -> Result<usize, Errno> {
                 Err(_) => None,
             };
             match found {
-                Some(slot) => Ok(slot as u64),
+                Some(slot) => {
+                    k.slots[slot].maker = Some(self::slot());
+                    Ok(slot as u64)
+                }
                 None if k.slots.iter().skip(1).all(|s| s.taken) => Err(Errno::AGAIN),
                 None => {
                     set_waits(k, vec![Key::Worker]);
@@ -584,7 +592,7 @@ pub fn fork(block: &mut Block, number: u64, mut a: [u64; 6]) -> Answer {
         block.pointer()
     };
     let pointers = [pointer, crate::thread::other_pointer()];
-    let child = kernel(|k| {
+    kernel(|k| {
         let child = k.number();
         let new = me(k, |p| Process {
             memory: made.memory,
@@ -624,6 +632,7 @@ pub fn fork(block: &mut Block, number: u64, mut a: [u64; 6]) -> Answer {
             news: None,
             handle: None,
             told_first: None,
+            is_left: false,
             borrowed: false,
         });
         let new = k.processes.entry(child).or_insert(new);
@@ -643,27 +652,28 @@ pub fn fork(block: &mut Block, number: u64, mut a: [u64; 6]) -> Answer {
                 thread.traced = traced;
             }
         }
-        child
-    });
-    if flags & PARENT_NUMBER != 0 {
-        kernel(|k| me(k, |p| p.memory.put(a[2], &child.to_le_bytes())))?;
-    }
-    if flags & HANDLE != 0 {
-        kernel(|k| tell_handle(k, child, a[5]))?;
-    }
-    let number = (flags & CHILD_NUMBER != 0).then_some(a[3]);
-    kernel(|k| {
+        if flags & PARENT_NUMBER != 0 {
+            // As Linux, that does not mind if it cannot.
+            let _ = me(k, |p| p.memory.put(a[2], &child.to_le_bytes()));
+        }
+        let told = match flags & HANDLE != 0 {
+            true => tell_handle(k, child, a[5]),
+            false => Ok(()),
+        };
+        // All at once: if this process is ended before, there is no child, and if it is after, the
+        // child does not need it.
         let job = Job::Go {
+            // Made again here, with the lock, for what it has inside to be where the child gets to.
             registers: Box::new(registers.clone()),
             pointers,
             traps: rewrite::traps(),
             memory: made.snapshot,
-            number,
+            number: (flags & CHILD_NUMBER != 0).then_some(a[3]),
         };
-        k.slots[slot].job = Some((child, job));
-    });
-    set_off(slot);
-    Ok(u64::from(child))
+        (k.slots[slot].job, k.slots[slot].maker) = (Some((child, job)), None);
+        set_off(slot);
+        told.map(|()| child.into())
+    })
 }
 
 /// What `clone3` is asked for, in the order of `clone`: how, the stack, where to leave the number
@@ -775,6 +785,7 @@ fn lend(
                 news: None,
                 handle: None,
                 told_first: None,
+                is_left: false,
                 borrowed: true,
             }
         });
@@ -829,6 +840,14 @@ fn open_process(k: &mut Kernel, number: u32, flags: u32) -> Answer {
 fn tell_handle(k: &mut Kernel, child: u32, to: u64) -> Result<(), Errno> {
     let number = open_process(k, child, 0)? as u32;
     me(k, |p| p.memory.put(to, &number.to_le_bytes()))
+}
+
+/// To be called in a process that has just been made as a copy of another one.
+#[cfg(target_os = "linux")]
+fn be_alone() {
+    MANY.store(false, Ordering::Relaxed);
+    LENT.with_borrow_mut(Vec::clear);
+    LOOK.set(true);
 }
 
 /// The process that a descriptor is of.
@@ -988,7 +1007,7 @@ fn add_thread(block: &mut Block, flags: u64, a: [u64; 6]) -> Answer {
 }
 
 /// Says that this process of Windows cannot be used for another program.
-#[cfg_attr(target_os = "macos", expect(dead_code, reason = "only for Windows"))]
+#[cfg_attr(unix, expect(dead_code, reason = "only for Windows"))]
 pub fn use_up() {
     MANY.store(true, Ordering::Relaxed);
 }
@@ -1089,6 +1108,11 @@ fn resolve(
     Err(Errno::LOOP)
 }
 
+/// `ADDR_NO_RANDOMIZE`, of `personality`.
+const SAME_PLACES: u32 = 0x4_0000;
+/// `PER_CLEAR_ON_SETID`: that one, memory that can always be run, addresses of 3 GB and page zero.
+const LIKES_LESS_CARE: u32 = SAME_PLACES | 0x40_0000 | 0x20_0000 | 0x10_0000;
+
 /// Changes the program of this process. Returns the registers to start with.
 pub fn exec(
     path: &str,
@@ -1124,10 +1148,12 @@ fn exec_in(
     // Mistakes in the file are to be found while the old program is still there.
     elf::check(tree, &path)?;
     // From here on nothing of `/proc` is needed, so this is not going to be done twice.
-    #[cfg(windows)]
+    #[cfg(target_arch = "x86_64")]
     let is_traced = split(process).0.traced.is_some();
     #[cfg(windows)]
-    let known = match is_traced || elf::reads_code(&path) {
+    let stays = process.user.likes & SAME_PLACES != 0;
+    #[cfg(windows)]
+    let known = match is_traced || stays || elf::reads_code(&path) {
         true => None,
         false => Loaded::known(tree, &path),
     };
@@ -1149,15 +1175,14 @@ fn exec_in(
         process.memory.clear()?;
         rewrite::set_traps(&[]);
     }
-    #[cfg(windows)]
+    #[cfg(target_arch = "x86_64")]
     {
         process.memory.code = crate::memory::Changed {
-            is_plain: is_traced,
+            is_plain: is_traced || cfg!(target_os = "linux"),
             ..Default::default()
         };
     }
     split(process).0.locks = None;
-    (process.user.able, process.user.keeps) = (false, false);
     process.user.is_closed = false;
     let program = tree.node(tree.find(ROOT, &path, true)?);
     let more_rights = !split(process).0.rules.no_more_rights;
@@ -1168,6 +1193,15 @@ fn exec_in(
         process.user.effective.1 = program.group;
     }
     process.user.saved = process.user.effective;
+    process.user.begin();
+    if process.user.effective != process.user.real {
+        // Who asks for it does not choose how a program with more rights is.
+        process.user.likes &= !LIKES_LESS_CARE;
+    }
+    if placed.is_none() && process.user.likes & SAME_PLACES == 0 {
+        let done = process.memory.scatter();
+        done.inspect_err(|_| process.signals.kill())?;
+    }
     let start = elf::load(
         &mut process.memory,
         codes,
@@ -1220,12 +1254,9 @@ pub fn set_user(k: &mut Kernel) {
     let user = k.processes.get(&current()).map(|p| &p.user);
     let files = user.map_or((0, 0), User::for_files);
     k.tree.group = Some(files.1);
-    let user = user.filter(|_| files.0 != 0);
+    let user = user.and_then(User::about_files);
     if user.is_some() || k.tree.user.is_some() {
-        k.tree.user = user.map(|u| User {
-            effective: files,
-            ..u.clone()
-        });
+        k.tree.user = user;
     }
     let root = k.processes.get(&current()).map(|p| p.files.root);
     k.tree.root = root.unwrap_or(ROOT);
@@ -1395,9 +1426,9 @@ fn exec_elsewhere(
             arguments: arguments.to_vec(),
             environment: environment.to_vec(),
         };
-        k.slots[slot].job = Some((number, job));
+        (k.slots[slot].job, k.slots[slot].maker) = (Some((number, job)), None);
+        set_off(slot);
     });
-    set_off(slot);
     if guest {
         go_back(block);
         return Ok(0);
@@ -1526,7 +1557,8 @@ fn wait_for(
         }
         for (&number, process) in &k.processes {
             let is_told_first = process.told_first.is_some();
-            let is_mine = process.told_first.unwrap_or(process.parent) == mine;
+            let parent = (!process.is_left).then_some(process.parent);
+            let is_mine = process.told_first.or(parent) == Some(mine);
             if found.is_some() || number == mine || !wanted(number, process.group) {
                 continue;
             }
@@ -1684,10 +1716,13 @@ pub fn signal(k: &mut Kernel, number: u32, thread: Option<u32>, signal: u32) {
         .threads
         .iter()
         .any(|(&n, t)| thread.is_none_or(|w| w == n) && process.signals.ends_with(&t.mask, signal));
-    // The first process only gets the signals it has a handler for.
+    // The first process only gets the signals it has a handler for, unless it is as if it had
+    // another one before.
+    let ends_first = ends && (!k.reaps || signal == signals::KILL);
     let is_told = trace::is_told(process, thread, signal);
-    let first =
-        number == 1 && !is_told && (ends || signal != 0 && process.signals.stops_with(signal));
+    let first = number == 1
+        && !is_told
+        && (ends_first || signal != 0 && process.signals.stops_with(signal));
     if signal == 0 || process.ended.is_some() || first {
         return;
     }
@@ -1700,6 +1735,7 @@ pub fn signal(k: &mut Kernel, number: u32, thread: Option<u32>, signal: u32) {
         let slot = process.slot;
         leave_locks(k, number);
         if body::end(slot, k.slots[slot].process) {
+            k.leave_unborn(slot);
             k.end(number, End::Signal(signal));
             return;
         }
@@ -1765,6 +1801,7 @@ pub fn end_now(k: &mut Kernel, number: u32) {
     };
     leave_locks(k, number);
     if body::end(slot, k.slots[slot].process) {
+        k.leave_unborn(slot);
         k.end(number, End::Signal(9));
     }
 }

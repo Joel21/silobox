@@ -12,6 +12,7 @@ use crate::usb::{Done, GONE, Work};
 
 #[cfg_attr(windows, path = "windows/usb.rs")]
 #[cfg_attr(target_os = "macos", path = "mac/usb.rs")]
+#[cfg_attr(target_os = "linux", path = "linux/usb.rs")]
 mod system;
 #[cfg(windows)]
 pub use system::prepare;
@@ -73,6 +74,7 @@ fn end(id: u64, mut done: Done) {
 }
 
 /// Gives a report to who waits for it.
+#[cfg_attr(target_os = "linux", allow(dead_code, reason = "no device gets there"))]
 fn arrived(device: u32, interface: u8, place: usize, report: &[u8]) {
     kernel(|k| {
         let wakes = k.tree.usb.arrived(device, interface, place, report);

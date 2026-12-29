@@ -27,6 +27,8 @@ mod groups;
 mod guard;
 mod hub;
 mod inside;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod isolated;
 mod net;
 mod plain;
 mod sampler;
@@ -44,6 +46,11 @@ pub use guard::{
     run, set_hosts, set_networks, set_usb, share_volumes, signal, stop, usage,
 };
 pub use plain::{build_in, built, is_on as is_plain, make_whole, shares_files, whole};
+/// How a name of a file of a container is written in this computer.
+pub fn name_there(name: &str) -> String {
+    name.into()
+}
+
 pub use silobox_common::{
     Change, Extra, Folder, Image, ImageKind, Lan, Layer, MOUNTS, Near, ProcessInfo, Program,
     Streams, Tag, Usage, UsbDevice, close, copy, discard, is_settled, limit, pack, private_folder,
@@ -75,6 +82,9 @@ pub fn worker(arguments: &[String]) -> Result<(), String> {
         [what] if what == hub::NAME => hub::run(),
         [what] if what == cards::NAME => cards::run(),
         [what] if what == inside::NAME => inside::run(),
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        _ => isolated::worker(arguments),
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         _ => Err("wrong arguments".into()),
     }
 }

@@ -27,6 +27,7 @@ $s pull alpine 2>&1
 $s run alpine true
 check hello 'Linux aarch64 0' '$s run alpine sh -c "echo \$(uname) \$(uname -m) \$(id -u)"'
 check code 7 '$s run alpine sh -c "exit 7"; echo $?'
+check init 143 '$s run --rm --init alpine sh -c "(sleep 0.3; kill 1) & sleep 5; echo no" 2>/dev/null; echo $?'
 check signal 137 '$s run alpine sh -c "sh -c \"kill -9 \\\$\\\$\"; exit \$?" 2>/dev/null; echo $?'
 check missing "*not found*127" '$s run alpine nothing-like-this; echo $?'
 check forbidden "*126" '$s run alpine /etc/passwd; echo $?'
@@ -53,6 +54,7 @@ check links-stay-in "*o such file*" '$s run -v "$work/d:/data" alpine ls /data/o
 check fills "*repositories*" '$s run -v nt-volume:/etc/apk alpine true; $s run -v nt-volume:/x alpine ls /x; $s volume rm nt-volume >/dev/null'
 check many-files "4501500 3000" '$s run -v nt-names:/v alpine sh -c "mkdir -p /v/a; for i in \$(seq 3000); do echo \$i > /v/a/.t\$i; mv /v/a/.t\$i /v/a/f\$i; done; mv /v/a /v/b"; $s run -v nt-names:/v alpine sh -c "cat /v/b/f* | awk \"{s+=\\\$1} END {print s, NR}\""; $s volume rm nt-names >/dev/null'
 check watch "*n*/data*new*" '$s run -d --name nt4 -v "$work/d:/data" alpine inotifyd - /data >/dev/null; sleep 1; echo x > "$work/d/new"; sleep 1.5; $s logs nt4; $s rm -f nt4 >/dev/null'
+check told-once 1 '$s run --rm -v "$work/d:/data" alpine sh -c "inotifyd - /data:w > /told & sleep 0.5; : > /data/own; sleep 1.5; grep -c own /told"'
 check tmpfs drwxrwxrwt '$s run --tmpfs /srv alpine sh -c "ls -ld /srv | cut -d\" \" -f1"'
 # The clock of another thread.
 check clock-of-another fine '$s run alpine sh -c "apk add -q python3 && python3 -c \"
@@ -148,6 +150,7 @@ for how in "" "-static -no-pie"; do export how
 done
 check zeros "zeros ok" '$s run -v "$here/zeros.c:/z.c:ro" alpine sh -c "apk add -q gcc musl-dev && gcc -O2 -pthread -o /z /z.c && /z"'
 check holes "good" '$s run -v "$here/holes.c:/h.c:ro" alpine sh -c "apk add -q gcc musl-dev && gcc -O2 -DCOPIES -o /h /h.c && /h"'
+check kills "still running: 0" '$s run -v "$here/kills.sh:/k.sh:ro" alpine sh /k.sh 2>/dev/null'
 check leftovers "nothing left" '$s run -v "$here/leftovers.c:/l.c:ro" alpine sh -c "apk add -q gcc musl-dev && gcc -O1 -o /l /l.c && /l"'
 check overflow "*recovered 3 times the child, 3 the threads, 12 without a handler, signal 11" '$s run -v "$here/overflow.c:/overflow.c:ro" alpine sh -c "apk add -q gcc musl-dev && gcc -O1 -pthread -o /overflow /overflow.c && echo \$(/overflow)"'
 check nginx "*Welcome to nginx*" '$s run -d --name nt4 -p 18082:80 nginx:alpine >/dev/null; for i in $(seq 100); do curl -s localhost:18082 && break; sleep 0.1; done; $s rm -f nt4 >/dev/null'

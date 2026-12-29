@@ -42,10 +42,12 @@ Debian, Ubuntu, nginx, PostgreSQL, Redis, Java, Python, Node.js and Go ([test](t
 them, nor images for x86-64.
 
 - **Images**: `pull`, `push`, `tag`, `images`, `history`, `rmi`, with downloads that resume; `login` for private
-  registries, with the password kept by the system; `save` and `load` for files that Docker reads too.
-  `scan` looks for known flaws (CVE) in what an image has of Alpine, Debian, Ubuntu, Rocky, Alma and openSUSE, and in its packages of
-  Python, npm and Go. It asks [osv.dev](https://osv.dev), which is told the names and versions of the packages, and only when you run it.
+  registries, with the password kept by the system; `save` and `load` for files that Docker reads too, and those of Podman.
+  `scan` looks for known flaws (CVE) in what an image has of Alpine, Debian, Ubuntu, Red Hat, Rocky, Alma and openSUSE, and in its packages of
+  Python, npm, Java (Maven), Go, and Rust if built with `cargo auditable`. It asks [osv.dev](https://osv.dev), which is told the names and versions of the packages, and only when you run it.
   `--fail-on high` makes a script stop. Of distributions that are no longer looked after nobody tells ([test](tests/scan.sh)).
+  `build` also takes `ADD` of repositories of git, `https://.../name.git#branch:folder`, and all a build can be in one:
+  `build -t app https://.../name.git#branch:folder`. They are cloned in a container with the image `alpine/git`.
   `trust add ghcr.io/me --key cosign.pub` only lets in images from there that are signed with that key by
   [cosign](https://github.com/sigstore/cosign), and `verify` tells whether one is ([test](tests/trust.sh)).
 - **Containers**: in the foreground, with a terminal (`-it`) or in the background (`-d`); `create`, `ps`,
@@ -218,8 +220,13 @@ options. Some things differ from Docker:
   rights; and 512 processes at most. `x-sandbox: true` in a Compose file. It is not a virtual machine: the kernel is still
   shared ([test](tests/sandbox.sh), [ways out that are tried](tests/escape.c)). With Windows images it is the same, but that they
   have no networks at all, and get folders of the computer only with `:ro` ([test](.github/workflows/containers.yml)). Parts of it go alone too: `--read-only`, `--pids-limit` and
-  `--security-opt no-new-privileges`, with Linux images.
-- **On Linux**, `run` also takes the other `--cap-add`, `--cap-drop`, `--privileged`, `--init`, `--device`,
+  `--security-opt no-new-privileges`, with Linux images. So does `--init`.
+- **`--isolation kernel`**, on Linux with an x86-64 processor, goes further: the programs of the container do not reach
+  the kernel. Their system calls are served by silobox, with the engine that runs Linux images where there is no Linux, in
+  processes that can hardly do anything. There is still no virtual machine. It takes no devices, graphics cards, programs of
+  32 bits nor `--network host`; pipes, new processes and files in shared folders go slower ([test](tests/linux.sh), with
+  `ISOLATION=kernel`). It needs the silobox for `x86_64-unknown-linux-musl`, which is the one that is published.
+- **On Linux**, `run` also takes the other `--cap-add`, `--cap-drop`, `--privileged`, `--device`,
   `--ulimit`, `--shm-size`, `--sysctl`, `--network host` and others of Docker. On Windows they do nothing
   and it is said. As root it also works, with its files in `/var/lib/silobox`. `--gpus` has been tried with
   NVIDIA, in WSL and, without namespaces, in a cluster.
@@ -261,15 +268,26 @@ running `cmd /c exit 0` and getting the prompt back takes 0.6 s without network 
 (medians of 5). The first start of an image also unpacks it, which for Server Core
 (2.4 GB to download) takes about two minutes.
 
-On Linux, next to Docker in the same machine of GitHub (Ubuntu 24.04, medians of 20):
+On Linux, next to Docker in the same machine of GitHub (Ubuntu 26.04 on an AMD EPYC 9V45, medians of 20 for the first three, of 5
+for the rest, and one turn of ending, Redis and `iperf3`). Where both are the kernel of Linux at work, they do the same. The last column is
+`--isolation kernel`, that is slower where a program makes others or uses folders of the computer:
 
-| | silobox | Docker |
-|---|---:|---:|
-| `run --rm alpine true`, with network | 34 ms | 251 ms |
-| The same, without network | 27 ms | 172 ms |
-| `exec` | 14 ms | 50 ms |
-| `iperf3` to a published port | 42 Gbit/s | 33 Gbit/s |
-| 20,000 small files | 1.51 s | 1.53 s |
+| | silobox | Docker | silobox, isolated |
+|---|---:|---:|---:|
+| Run a program and delete the container, with network | 31 ms | 179 ms | 25 ms |
+| The same, without network | 24 ms | 119 ms | 25 ms |
+| Another program in a container that is up (`exec`) | 4 ms | 35 ms | 3 ms |
+| End a container that does not heed | 156 ms | 253 ms | 104 ms |
+| 1 M reads and 1 M writes of a byte (`dd`) | 0.66 s | 0.65 s | 0.93 s |
+| 500 programs | 0.11 s | 0.10 s | 0.10 s |
+| 500 `fork` | 0.06 s | 0.06 s | 0.13 s |
+| 200 pipelines of three | 0.10 s | 0.09 s | 0.26 s |
+| 2,000 files: write, read and delete | 0.15 s | 0.16 s | 0.04 s |
+| The same in a folder of the computer | 0.11 s | 0.12 s | 0.26 s |
+| Redis, `SET` / `GET` a second | 102,000 / 101,000 | 104,000 / 102,000 | 213,000 / 207,000 |
+| Redis, 16 at a time | 1.14 M / 1.41 M | 1.08 M / 1.31 M | 1.34 M / 1.71 M |
+| `iperf3` to a published port | 45 Gbit/s | 41 Gbit/s | 50 Gbit/s |
+| Only calculating | 1.07 s | 1.04 s | 1.04 s |
 
 On Windows, next to Docker Desktop 4.96.1 with WSL 2 in the same laptop (i7-10870H, in a power plan
 that keeps it slow, so only compare one column with the other; medians of 4 or 5 turns, one of each at

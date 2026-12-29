@@ -15,6 +15,9 @@ use crate::signals::{CHILD, Info, KILL};
 use crate::thread::Block;
 
 pub mod requests;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[path = "linux/watches.rs"]
+pub mod watches;
 
 /// The signal of whatever is told that is not one.
 pub const TRAP: u32 = 5;
@@ -111,8 +114,11 @@ pub struct Traced {
     /// Nobody looks from then on.
     pub leaves: bool,
     /// The debug registers.
-    #[cfg(windows)]
+    #[cfg(target_arch = "x86_64")]
     pub debug: [u64; 8],
+    /// What there was where they are, the last time.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub watched: [u64; 4],
 }
 
 impl Traced {
@@ -177,6 +183,8 @@ fn stop(state: &mut State, status: u32, info: Info, moment: Moment, call: u64) -
     let own = processes::thread();
     let bases = [crate::thread::own_pointer(), crate::thread::other_pointer()];
     kernel(|k| {
+        #[cfg(target_os = "linux")]
+        crate::patches::undo(k);
         let by = me(k, |p| {
             let place = state.words[PC];
             let shown = p.memory.shown_place(place);
@@ -422,7 +430,7 @@ pub fn tells_start(number: u64) -> bool {
 pub fn start_call(block: &mut Block, mut state: State) -> bool {
     let number = block.registers.number();
     // In others it is where the first thing that is given to it goes.
-    #[cfg(windows)]
+    #[cfg(target_arch = "x86_64")]
     {
         state.words[ANSWER] = i64::from(-crate::errno::Errno::NOSYS.0).cast_unsigned();
     }
@@ -449,8 +457,10 @@ pub fn start_call(block: &mut Block, mut state: State) -> bool {
         }
     }
     block.restore(&state);
-    #[cfg(windows)]
+    #[cfg(target_arch = "x86_64")]
     block.registers.ask_again(call);
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    block.go_back();
     #[cfg(target_os = "macos")]
     {
         block.registers.set_number(call);
@@ -473,6 +483,10 @@ pub fn arm(state: &mut State, again: bool) -> bool {
     }
     let steps = kernel(|k| {
         me(k, |p| {
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            if watches::look(p, state.words[PC]).is_some() {
+                return true;
+            }
             let traced = split(p).0.traced.as_ref();
             traced.is_some_and(|t| t.way == Way::Step)
         })

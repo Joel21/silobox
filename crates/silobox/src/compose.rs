@@ -19,14 +19,15 @@ use silobox_oci::{Digest, Healthcheck, Reference};
 
 use crate::Failure;
 use crate::arguments::{
-    Options, UsageError, add_extra, add_variable, add_variables, is_known, parse_cards,
-    parse_empty, parse_folder, parse_host, parse_memory, parse_own_address, parse_platform,
-    parse_processors, parse_restart, parse_seconds, parse_time, settle_extra,
+    Options, UsageError, add_extra, add_variable, add_variables, is_isolated, is_known,
+    parse_cards, parse_empty, parse_folder, parse_host, parse_memory, parse_own_address,
+    parse_platform, parse_processors, parse_restart, parse_seconds, parse_time, settle_extra,
 };
 use crate::attach::raw;
 use crate::builder::Build;
 use crate::container::Request;
 use crate::dockerfile::expand;
+use crate::git::Repository;
 use crate::home::{Home, Os, Wanted, is_attended, is_name};
 use crate::lan::{Card, Said};
 use crate::log;
@@ -1159,6 +1160,9 @@ fn read_service(
             settings.address = Some(parse_own_address(&address)?);
         }
     }
+    if let Some(value) = fields.take("isolation") {
+        settings.extra.isolated = is_isolated(&scalar("isolation", value)?)?;
+    }
     settings.extra.no_host = fields.take("x-no-host") == Some(&Value::Bool(true));
     read_extra(&mut fields, &mut settings.extra)?;
     for value in list(fields.take("x-usb")) {
@@ -1204,14 +1208,7 @@ fn read_service(
     request.terminal = is_on(fields.take("tty"));
     let platform = fields.text("platform")?;
     let platform = platform.map(|p| parse_platform(&p)).transpose()?;
-    fields.finish(&[
-        "expose",
-        "init",
-        "links",
-        "isolation",
-        "networks",
-        "pull_policy",
-    ]);
+    fields.finish(&["expose", "init", "links", "networks", "pull_policy"]);
     Ok(Service {
         request,
         build,
@@ -1226,6 +1223,9 @@ fn read_extra(fields: &mut Fields, extra: &mut Extra) -> Result<(), Failure> {
     let is_linux = cfg!(any(target_os = "linux", target_os = "android"));
     if fields.take("read_only") == Some(&Value::Bool(true)) {
         add_extra(extra, "read-only", "true")?;
+    }
+    if fields.take("init") == Some(&Value::Bool(true)) {
+        add_extra(extra, "init", "true")?;
     }
     if !is_linux {
         for (name, option) in [
@@ -1246,10 +1246,8 @@ fn read_extra(fields: &mut Fields, extra: &mut Extra) -> Result<(), Failure> {
         }
         return Ok(());
     }
-    for name in ["init", "privileged"] {
-        if fields.take(name) == Some(&Value::Bool(true)) {
-            add_extra(extra, name, "true")?;
-        }
+    if fields.take("privileged") == Some(&Value::Bool(true)) {
+        add_extra(extra, "privileged", "true")?;
     }
     for (name, option) in [
         ("cap_add", "cap-add"),
@@ -1297,14 +1295,26 @@ fn read_build(
         name,
         ..Build::default()
     };
+    let place = |text: String| match Repository::parse(&text) {
+        Some(_) => text.into(),
+        None => folder.join(text),
+    };
     let Value::Object(_) = value else {
-        build.context = folder.join(scalar("build", value)?);
+        build.context = place(scalar("build", value)?);
         return Ok(build);
     };
     let mut fields = Fields::new("build", value)?;
-    build.context = folder.join(fields.text("context")?.unwrap_or(".".into()));
-    // Unlike with `build -f`, it starts at the context.
-    build.file = fields.text("dockerfile")?.map(|f| build.context.join(f));
+    build.context = place(fields.text("context")?.unwrap_or(".".into()));
+    // Unlike with `build -f`, it starts at the context. In a repository, silobox does the same.
+    let is_far = Repository::parse(&build.context.to_string_lossy()).is_some();
+    let file = fields.text("dockerfile")?;
+    build.file = file.map(|f| {
+        if is_far {
+            f.into()
+        } else {
+            build.context.join(f)
+        }
+    });
     build.target = fields.text("target")?.map(|t| t.to_lowercase());
     for pair in pairs("args", fields.take("args"), '=')? {
         match pair.split_once('=') {

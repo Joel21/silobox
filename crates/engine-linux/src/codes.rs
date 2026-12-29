@@ -8,7 +8,8 @@ use std::rc::Rc;
 use std::sync::{Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
-use silobox_common::{Item, Piece, Writer};
+use silobox_common::packed::Writer;
+use silobox_common::{Item, Piece};
 
 use crate::data::{Data, Pages};
 use crate::errno::Errno;
@@ -40,7 +41,7 @@ pub fn set_traps(new: &[(u64, u64)]) {
 }
 
 /// The detour for the `int3` at `address`, if it is one of ours.
-#[cfg_attr(target_os = "macos", expect(dead_code, reason = "only for Windows"))]
+#[cfg_attr(unix, expect(dead_code, reason = "only for Windows"))]
 pub fn trap(address: u64) -> Option<u64> {
     let traps = TRAPS.lock().unwrap_or_else(PoisonError::into_inner);
     traps.as_ref()?.get(&address).copied()

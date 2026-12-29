@@ -30,7 +30,7 @@ use crate::shared::{self, kernel};
 use crate::tree::{Id, Kind, Node, ROOT, Tree};
 
 #[cfg_attr(windows, path = "windows/there.rs")]
-#[cfg_attr(target_os = "macos", path = "mac/there.rs")]
+#[cfg_attr(unix, path = "unix/there.rs")]
 mod there;
 
 use there::{bring, can_be_there, give, let_files_go, put_there};
@@ -46,7 +46,7 @@ const PIECE: u64 = 256 << 10;
 const AHEAD: u64 = 2 << 20;
 /// Files of this size or more are not copied while nobody changes them: Windows puts them in the
 /// memory of the processes.
-#[cfg_attr(target_os = "macos", expect(dead_code, reason = "only for Windows"))]
+#[cfg_attr(unix, expect(dead_code, reason = "only for Windows"))]
 const LARGE: u64 = 4 << 20;
 /// The most that is read at once.
 const LARGEST: u64 = 4 << 20;
@@ -168,10 +168,10 @@ pub enum Ask {
     Give(u64),
     /// To keep a handle that the process that asks has for something of the cards. Answers with
     /// its number.
-    #[cfg_attr(target_os = "macos", expect(dead_code, reason = "only for Windows"))]
+    #[cfg_attr(unix, expect(dead_code, reason = "only for Windows"))]
     Keep(u64),
     /// To have in the process that asks what has that number.
-    #[cfg_attr(target_os = "macos", expect(dead_code, reason = "only for Windows"))]
+    #[cfg_attr(unix, expect(dead_code, reason = "only for Windows"))]
     Lend(u64),
     Make(String, What, Owner),
     /// `true` for a directory.
@@ -236,11 +236,11 @@ pub struct Folders {
     /// What programs may change in their memory.
     mapped: Vec<(Id, u64)>,
     /// The files that Windows has put in memory, by their place in the tree and their number.
-    #[cfg_attr(target_os = "macos", expect(dead_code, reason = "only for Windows"))]
+    #[cfg_attr(unix, expect(dead_code, reason = "only for Windows"))]
     there: Vec<(Id, u64)>,
     /// Which processes of Windows have the files that are in each place: the handle of the process,
     /// and the one that it has.
-    #[cfg_attr(target_os = "macos", expect(dead_code, reason = "only for Windows"))]
+    #[cfg_attr(unix, expect(dead_code, reason = "only for Windows"))]
     given: Vec<(u64, usize, u64)>,
     /// The files with several names: by their folder and what tells them apart in the disk, their
     /// place and their number.
@@ -1814,12 +1814,13 @@ fn noticed(mount: usize, paths: &[String]) {
         }
         let_go(&whole);
         kernel(|k| {
+            // The container itself is changing it, and nobody can wait for the disk meanwhile.
+            if k.tree.folders.expects(&whole) {
+                return;
+            }
             // It may have changed again.
             let now = shared::privately(|| disk::look(&whole));
             let tree = &mut k.tree;
-            if tree.folders.expects(&whole) {
-                return;
-            }
             let Some((directory, name, id)) = place(tree, mount, path) else {
                 return;
             };
@@ -1888,6 +1889,8 @@ fn differs(
             let node = tree.node(id);
             let host = node.host.as_ref()?;
             let seen = match entry.what {
+                // One that has just been made here has nothing that could be seen before.
+                What::File(0) if host.seen == (0, 0) => true,
                 What::File(size) => host.seen == (size, entry.written),
                 _ => true,
             };
@@ -1993,11 +1996,22 @@ fn fill(id: Id, path: &str) -> Result<(), Errno> {
     Ok(())
 }
 
+/// Why something cannot be put at a path.
+pub fn closed(path: &str) -> String {
+    format!("{path}: nothing can be over what the system tells")
+}
+
 /// Puts the folders in the container, before it starts.
 pub fn mount(folders: &[Folder]) -> Result<(), String> {
     let mut folders: Vec<_> = folders.iter().collect();
     // The ones that are inside others have to come later.
     folders.sort_by_key(|f| f.target.split('/').filter(|p| !p.is_empty()).count());
+    for folder in &folders {
+        let is_open = settle(|k| k.tree.is_open_place(&folder.target));
+        if !is_open.map_err(|e| format!("{}: {e:?}", folder.target))? {
+            return Err(closed(&folder.target));
+        }
+    }
     // And they get what the image has there, which the others may hide.
     let mut filled = BTreeMap::new();
     for (i, folder) in folders.iter().enumerate().filter(|(_, f)| f.fill) {

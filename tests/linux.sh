@@ -1,9 +1,17 @@
 #!/bin/bash
 # Containers of Linux images in Linux: everything that silobox does, for real.
 # Usage: linux.sh SILOBOX
+# With ISOLATION=kernel, with the engine that does not let programs reach the kernel. What is only of the
+# kernel is then not tried.
 s=$(realpath "$1"); bad=0; good=0
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
+if [ "${ISOLATION:-}" = kernel ]; then
+    without=" filtered device same-network-exec same-network "
+    printf '#!/bin/sh\ncase "$1" in run|create) what=$1; shift; exec "%s" "$what" --isolation kernel "$@" ;; esac\nexec "%s" "$@"\n' "$s" "$s" > "$work/silobox"
+    chmod +x "$work/silobox"; s=$work/silobox
+fi
 check() { # name, wanted, got
+    [[ "${without:-}" == *" $1 "* ]] && return
     if [[ "$3" == $2 ]]; then good=$((good+1)); else bad=$((bad+1)); echo "FAIL $1: wanted [$2], got [$3]"; fi
 }
 clean() { $s rm -f nt1 nt2 nt3 nt4 >/dev/null 2>&1; $s rmi nt-image nt-build >/dev/null 2>&1; }
@@ -64,6 +72,10 @@ check settled 1 "$($s run --security-opt no-new-privileges alpine sh -c 'grep No
 filters() { grep Seccomp_filters /proc/self/status | cut -f2; }
 check unfiltered "$(filters)" "$($s run --security-opt seccomp=unconfined alpine sh -c 'grep Seccomp_filters /proc/self/status | cut -f2')"
 check filtered "$(($(filters)+1))" "$($s run alpine sh -c 'grep Seccomp_filters /proc/self/status | cut -f2')"
+check kills "still running: 0" "$($s run --rm -v "$PWD/$(dirname "$0")/kills.sh:/k.sh:ro" alpine sh /k.sh 2>/dev/null)"
+# Where a program has its things is not known before.
+where() { $s run --rm alpine grep -E 'stack|heap|busybox' /proc/self/maps | cut -d- -f1; }
+check scattered "" "$( (where; where) | sort | uniq -d)"
 check no-such-right "*no such right*" "$($s run --cap-add NOTHING alpine true 2>&1)"
 check closed "*ead-only*" "$($s run --read-only alpine touch /x 2>&1)"
 check closed-but "ok" "$($s run --read-only --tmpfs /tmp alpine sh -c 'touch /tmp/x /dev/shm/x && echo ok')"
@@ -78,6 +90,7 @@ check same-network "$(ls /sys/class/net | tr '\n' ' ')" "$($s run --network host
 check first "1 0" "$($s run --init alpine sh -c 'sh -c "sleep 0.1 & exit" ; sleep 0.4; echo $(ps | grep -c "^ *1 root") $(ps | grep -c "\[sleep\]")')"
 check first-code 7 "$($s run --init alpine sh -c 'exit 7'; echo $?)"
 $s run -d --init --name nt1 alpine sleep 1000 >/dev/null; $s stop nt1 >/dev/null; check first-stop 143 "$($s wait nt1)"; $s rm nt1
+check first-signal 143 "$($s run --rm --init alpine sh -c '(sleep 0.3; kill 1) & sleep 5; echo no'; echo $?)"
 # A file put in a folder leaves the folder as it was.
 mkdir -p /tmp/nt-into; echo x > /tmp/nt-into/f
 printf 'FROM alpine\nRUN adduser -D me; chown me:me /srv\nCOPY f /tmp/f\nCOPY f /srv/f\n' > /tmp/nt-into/Dockerfile
@@ -124,6 +137,8 @@ $s kill nt1; $s rm nt1; check gone "" "$($s ps -a --format '{{.Names}}' | grep n
 # Without a handler it ends at once.
 $s run -d --name nt1 alpine sleep 1000 >/dev/null; a=$(date +%s%N); $s stop nt1 >/dev/null
 check stops-now yes "$([ $(( ($(date +%s%N)-a)/1000000 )) -lt 1500 ] && echo yes || echo no)"; $s rm nt1
+# What a program changes in a folder is told once, and not again when the disk tells about it.
+check told-once 1 "$($s run -v "$work/d:/data" alpine sh -c 'inotifyd - /data:w > /told & sleep 0.5; : > /data/own; sleep 1.5; grep -c own /told')"
 # Network.
 check internet "*latest-stable*" "$($s run alpine wget -qO- https://dl-cdn.alpinelinux.org/alpine/)"
 check no-network "*bad address*" "$($s run --network none alpine wget -T 3 -qO- http://example.com 2>&1)"
@@ -204,6 +219,21 @@ check copy-attacks "" "$(part bash "$(dirname "$0")/copy-attacks.sh" "$s" | grep
 check build-attacks "" "$(part bash "$(dirname "$0")/build-attacks.sh" "$s" | grep -v "^ok ")"
 check scan "" "$(part bash "$(dirname "$0")/scan.sh" "$s" | grep -v "^ok ")"
 check attacks "" "$(part bash "$(dirname "$0")/attacks.sh" "$s" | grep -vE "^ok |good, 0 bad$")"
+if [ "${ISOLATION:-}" = kernel ]; then
+    # What here is not of Linux itself, but of the engine.
+    own() { # name, wanted, how to compile it
+        check "$1" "$2" "$($s run --rm -v "$PWD/$(dirname "$0")/$1.c:/x.c:ro" alpine sh -c "apk add -q gcc musl-dev && gcc $3 -pthread -o /x /x.c && /x" 2>&1 | tr '\n' ' ')"
+    }
+    own vectors "alone 0 0 signals 0 0 1 threads 0 " -O2
+    own forks "* 60 forks, 0 without memory " -O2
+    own overflow "recovered 3 times the child, 3 the threads, 12 without a handler, signal 11 " -O1
+    own zeros "zeros ok " -O2
+    own holes "good " "-O2 -DCOPIES"
+    own leftovers "nothing left " -O1
+    own detached "ended 300 " -O1
+    check java "*21.*" "$($s run --rm eclipse-temurin:21-alpine java -version 2>&1)"
+    check node "42" "$($s run --rm node:22-alpine node -e "console.log(6*7)" 2>&1 | tail -n 1)"
+fi
 check debugger "" "$(part bash "$(dirname "$0")/debugger.sh" "$s" | grep -vE "^ok |^debugger: 0 failed")"
 clean
 # Nothing is left.
