@@ -23,6 +23,7 @@ mod distro;
 mod dockerfile;
 mod events;
 mod gzip;
+mod hardware;
 mod home;
 mod linux;
 mod log;
@@ -35,6 +36,8 @@ mod profile;
 mod quote;
 mod record;
 mod resources;
+mod rpm;
+mod scan;
 mod screen;
 mod startup;
 mod template;
@@ -126,6 +129,10 @@ Images and volumes:
   logout   Forget the password of a registry
   images   List images; -q, only names; --format '{{.Repository}}', only that
   history  Print how an image was made; --no-trunc, with whole lines
+  scan     Look for known flaws (CVE) in the packages of an image; it tells osv.dev their names
+           and versions. --fixed, only those that a newer version does not have; --severity high,
+           only those as bad as that; --fail-on high, ends with 1 if there is one; --packages,
+           only what there is, asking nobody; --json
   rmi      Delete images; their files go with the next prune
   volume   ls, create [NAME], inspect NAME..., rm NAME..., or prune: those without
            a name that no container has; with -a, also those with one
@@ -144,6 +151,7 @@ Other:
   watch    Print how everything is, a line of JSON each second; --once, only one
   events   Tell what happens to containers, images and volumes; --since, --until,
            --filter event=start, --format
+  hardware List what else containers can be given: cards with an FPGA, pins...
   usb      List the devices of USB, for the --usb of run, and what containers get
            of each; -q; --format json. usb take DEVICE has the drivers of Windows
            or macOS leave one, for containers to have all of it; give, the opposite
@@ -240,7 +248,12 @@ Only when silobox runs in Linux:
                        Let it ask its kernel for anything
   --init               Put a small program first, that ends well and takes care
                        of what others leave
-  --device PATH[:PATH] Give it a device of this computer
+  --device PATH[:PATH] Give it a device of this computer, or a folder of them
+  --hardware KIND[=NAME,...]
+                       Give it all that there is of a kind, or only some: fpga,
+                       uio (what is in the AXI bus of the processor), gpio, i2c,
+                       spi, serial, jtag, iio, pwm or vfio. `silobox hardware`
+                       lists them. Those of USB, with --usb
   --shm-size SIZE      The most that /dev/shm holds (64m)
   --memory-swap SIZE   The most memory together with that in the disk
   --cpuset-cpus LIST   The processors it uses, such as 0-3,8
@@ -390,7 +403,7 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
                 | ("container", "attach" | "pause" | "unpause")
                 | ("image", "import")
                 | ("image", "pull" | "push" | "tag" | "save" | "load" | "build")
-                | ("image", "inspect" | "history") => what,
+                | ("image", "inspect" | "history" | "scan") => what,
                 _ => return Err(UsageError(format!("unknown command: {command} {what}")).into()),
             };
             return dispatch(what, rest);
@@ -627,8 +640,14 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
             let home = Home::having_image(&name.parse()?)?;
             more::history(&home, name, options.has("--no-trunc"))?;
         }
+        "scan" => {
+            if scan::scan(rest)? {
+                return Ok(ExitCode::from(1));
+            }
+        }
         "update" => update::update(rest)?,
         "usb" => usb::usb(rest)?,
+        "hardware" => hardware::hardware(rest)?,
         "info" => {
             Options::parse(rest, &[], &[])?.names(0..=0)?;
             more::info()?;

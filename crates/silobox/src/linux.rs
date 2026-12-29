@@ -395,6 +395,8 @@ impl Session<'_> {
         let address = has_own.then(|| self.take_address()).transpose()?;
         let (hosts, near) = self.around()?;
         let mut usb = Plugged::new(&settings.extra.usb)?;
+        let mut extra = settings.extra.clone();
+        crate::hardware::find(&mut extra)?;
         let program = Program {
             tool: None,
             arguments: linux.arguments,
@@ -418,7 +420,7 @@ impl Session<'_> {
             narrow: linux.narrow,
             folders,
             usb: usb.now(),
-            extra: settings.extra.clone(),
+            extra,
             profile: settings
                 .extra
                 .profile
@@ -495,6 +497,8 @@ impl Session<'_> {
             });
             mark("process");
             over.store(true, Ordering::Relaxed);
+            // Whoever waits for something about the names sees at once that it is over.
+            control::ask_for_names();
             watcher.thread().unpark();
             if let Some(checker) = checker {
                 checker.thread().unpark();

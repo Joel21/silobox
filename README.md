@@ -5,6 +5,10 @@ background service. On Linux, without being root and with no service either. On 
 virtual machine that others need. On Android, in an application like any other, without root.
 One program with a command line that will feel familiar to a Docker user.
 
+![What is between a program and the processor: with a virtual machine, a second Linux, the machine and its hypervisor; with silobox, only silobox and the system](site/card.png)
+
+There is [a page](https://pablosoage.github.io/silobox/) that shows it.
+
 ```powershell
 silobox run --rm alpine echo hello
 silobox run -d --name web -p 8080:80 nginx
@@ -39,6 +43,9 @@ them, nor images for x86-64.
 
 - **Images**: `pull`, `push`, `tag`, `images`, `history`, `rmi`, with downloads that resume; `login` for private
   registries, with the password kept by the system; `save` and `load` for files that Docker reads too.
+  `scan` looks for known flaws (CVE) in what an image has of Alpine, Debian, Ubuntu, Rocky, Alma and openSUSE, and in its packages of
+  Python, npm and Go. It asks [osv.dev](https://osv.dev), which is told the names and versions of the packages, and only when you run it.
+  `--fail-on high` makes a script stop. Of distributions that are no longer looked after nobody tells ([test](tests/scan.sh)).
 - **Containers**: in the foreground, with a terminal (`-it`) or in the background (`-d`); `create`, `ps`,
   `logs`, `exec`, `cp`, `stop`, `kill`, `start`, `restart`, `rename`, `wait`, `rm`, `inspect`, `stats`;
   restart policies, health checks, memory and CPU limits, labels, and `events` to follow what happens to them.
@@ -64,13 +71,13 @@ them, nor images for x86-64.
   on Linux, where it lets, it also reads the counters of the processor.
 - **Looking for mistakes**: `valgrind` works in Linux containers on Windows, so it needs neither Linux nor an administrator:
   memory that is lost or used wrongly, threads that write the same (Helgrind, DRD), and what a cache would do (Cachegrind,
-  Callgrind), which is simulated and not what the processor counts ([test](tests/linux.ps1)). So do `gdb` and `strace`,
+  Callgrind), which is simulated and not what the processor counts ([test](tests/linux.ps1)). So do `gdb` and `strace`, there and on macOS,
   also with programs of 32 bits and with those that already run: breakpoints, one instruction after another, what a
   program asks the system for, and a stop when a variable changes ([test](tests/debug.sh)).
-  `silobox debug NAME` lets a debugger of outside look at a program of any Linux container, on Linux and on Windows, with nothing in
+  `silobox debug NAME` lets a debugger of outside look at a program of any Linux container, on Linux, Windows and macOS, with nothing in
   the image and no port in it: `target remote | silobox debug NAME` in gdb. It works for programs of 32 bits too, and the
   program goes on if the debugger is killed ([Linux](tests/debugger.sh), [Windows](tests/debugger.ps1)). Not for ARM of
-  32 bits, on macOS, nor without namespaces, as on Android.
+  32 bits, nor without namespaces, as on Android.
 - **Files**: shared folders and volumes, also read-only. Programs in Linux containers are told at once of what
   changes in them, also from Windows (`inotify`), so servers that reload on save do it.
 - **Graphics cards**: `--gpus all`, with the driver of the computer; the image needs none. CUDA has been tried
@@ -96,6 +103,11 @@ them, nor images for x86-64.
   back; they need an administrator, and in macOS so does the container. Windows images get all the devices of the same class, as
   Windows does it. In Android it is the user who lets silobox use each device, and there are no serial ports. Tried with
   simulated devices ([Windows](tests/usb.ps1), [Linux](tests/usb.sh), [macOS](tests/usb-mac.sh)): cameras and sound have not been.
+- **`--hardware`** (Linux) gives a container the hardware that is not USB, by its kind: `fpga` (Alveo cards, with the XRT of the
+  computer if the image has none), `uio` (AXI of Zynq and Versal), `jtag`, `gpio`, `i2c`, `spi`, `serial`, `pwm`, `iio` and `vfio`, or only one of
+  them with `gpio=gpiochip0`. `silobox hardware` lists what there is, and `x-hardware: [uio, gpio]` is the same in a Compose file. No root is
+  needed if your user can open the files. An Alveo U250 and a U55C pass all of `xbutil validate` inside a container; the other buses have been tried
+  with [simulated ones](tests/hardware/sim.c) ([test](tests/hardware.sh)), but for `serial`, `iio` and `vfio`, that have not.
 - **`update`**: puts the newest version of silobox in the place of the one that you have, after checking its sum, and
   leaves all as it was if the new one does not run. `--check` only tells what it brings. silobox itself never looks for
   versions; `silobox-gui` does once a day, unless `SILOBOX_NO_UPDATE_CHECK` is set. In Android it only tells.
@@ -113,6 +125,9 @@ them, nor images for x86-64.
   projects, containers, images, volumes and networks, with logs, graphs of CPU and memory, programs and settings, and
   keys or the mouse to stop, start, open a shell, delete or free space. `watch` prints the same as JSON, a line each second.
   `silobox-gui` is a small window with the same, beside `silobox`.
+
+  ![silobox ui in a terminal, with the containers on the left and graphs of one of them on the right](site/shots/ui.png)
+
 - **`build`**: Dockerfiles with stages, cache, `.dockerignore`, `ARG`, `SHELL` and `HEALTHCHECK`. For
   Linux images also `RUN --mount`, here-documents, `ONBUILD`, `ADD` of addresses and archives (gzip,
   bzip2, xz and zstd), and `FROM scratch`.
@@ -157,7 +172,7 @@ For images of 32 bits on ARM, put `silobox-arm` there too: `cargo build --releas
 
 `silobox debug` needs `silobox-debug` beside `silobox`, also on Windows, as it runs in the containers:
 `rustup target add x86_64-unknown-linux-musl` and `cargo build --release --target x86_64-unknown-linux-musl` in
-`crates/debugger`.
+`crates/debugger`. On ARM, also on a Mac, it is `aarch64` in both.
 
 ### On Android
 
