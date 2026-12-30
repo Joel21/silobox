@@ -21,7 +21,7 @@ use silobox_profile::{Profile, Session};
 
 use crate::groups::Group;
 use crate::wire::{Order, Plug, Reply, Start, receive, send};
-use crate::{WORKER, fpga, gpu, inside, near, net, plain, sampler, sys};
+use crate::{WORKER, fpga, gpu, inside, near, net, plain, sampler, sys, way};
 
 /// The files of a container, before it starts.
 #[derive(Default)]
@@ -98,6 +98,8 @@ struct Running {
     cables: Mutex<net::Cables>,
     /// Whether its image is for 32 bits.
     narrow: bool,
+    /// Which graphics cards it has, if any.
+    cards: Option<Vec<u32>>,
     /// The files of its devices of USB, and what Linux told of them.
     usb: Mutex<(BTreeSet<String>, Vec<UsbNews>)>,
     /// What it was started with, if it has no namespaces.
@@ -432,11 +434,15 @@ pub fn exec(program: &Program, streams: Streams) -> Result<Started, String> {
         });
     }
     let running = running()?;
+    let mut program = program.clone();
+    if let Some(cards) = &running.cards {
+        program.cards.clone_from(cards);
+        gpu::tell(&mut program);
+    }
     let order = match &running.plain {
         None => {
-            let mut program = program.clone();
             program.narrow = running.narrow;
-            Order::Join(running.first, Box::new(program))
+            Order::Join(running.first, Box::new(program.clone()))
         }
         Some(start) => {
             let mut start = start.clone();
@@ -1091,7 +1097,7 @@ pub fn run(
             hosts(address, program.lan.is_some(), &setup.name, &setup.hosts),
         ),
         ("hostname", format!("{}\n", setup.name)),
-        ("resolv.conf", net::names(&program)),
+        ("resolv.conf", program.extra.resolver(&net::names(&program))),
     ] {
         fs::write(own.join(name), text).map_err(bad)?;
         mounts.push((own.join(name), format!("etc/{name}")));
@@ -1140,8 +1146,12 @@ pub fn run(
             mounts.push((own.join(name), format!("etc/{name}")));
         }
     }
+    let near = is_plain.then(|| way::start_near(&program)).transpose();
+    let near = near.map_err(|e| format!("the proxy: {e}"))?.flatten();
+    let (_relay, led) = near.unzip();
     let start = Start {
         program: program.clone(),
+        led,
         name: setup.name.clone(),
         guest: is_plain.then(plain::guest).transpose()?,
         bare: is_bare,
@@ -1150,6 +1160,10 @@ pub fn run(
         own: mounts,
         graphics,
     };
+    if is_bare && program.extra.is_led() {
+        let why = "--proxy and --dns-rule need a network of the container, and here it has the one of the computer";
+        return Err(why.to_owned());
+    }
     let plain = is_plain.then(|| start.clone());
     let order = Order::Start(Box::new(start));
     let mut coming = Coming::new(&order, program.terminal.is_some(), streams)?;
@@ -1197,6 +1211,7 @@ pub fn run(
             address,
             is_outside: program.lan.is_some(),
             cables: Mutex::new(cables),
+            cards: program.graphics.then(|| program.cards.clone()),
             narrow: program.narrow,
             usb: Mutex::new(all_of(&program.usb)),
             plain,

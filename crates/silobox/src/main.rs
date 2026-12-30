@@ -29,6 +29,7 @@ mod gzip;
 mod hardware;
 mod home;
 mod lan;
+mod lead;
 mod linux;
 mod log;
 mod made_of;
@@ -238,6 +239,13 @@ with the same exit code.
                        in Linux also host: with the network of this computer
   --no-host            Do not let it reach, as host.docker.internal, what only
                        listens inside this computer (Linux images)
+  --dns-rule NAME=ADDRESS|none
+                       What a name is for it, whatever its servers say; *.NAME is for
+                       all that end so, and none that it does not exist
+  --proxy URL|@FILE    All its connections go by http://[USER:PASSWORD@]HOST:PORT or
+                       socks5://..., without its programs knowing it. The proxy looks
+                       for the names, and nothing goes out in another way
+  --no-proxy LIST      Names, addresses and networks that do not go by it
   --sandbox            For what you do not trust (Linux images): a root without
                        rights, files that cannot change but in /tmp and volumes,
                        no network but internal ones, 512 processes and, in Linux,
@@ -304,7 +312,9 @@ Only when silobox runs in Linux:
   --ulimit NAME=N[:N]  A limit for each process, such as nofile=1024:4096
   --sysctl NAME=VALUE  A setting of Linux only for it, such as net.core.somaxconn
   --group-add GROUP    One more group for its user
-  --dns ADDRESS        Who to ask for names";
+  --dns ADDRESS        Who to ask for names
+  --dns-search NAME    Where to look for names that are not whole; . for nowhere
+  --dns-option OPTION  How to look for them, such as ndots:2";
 
 const PROFILE_USAGE: &str = "\
 Usage: silobox profile [OPTIONS] CONTAINER
@@ -936,6 +946,7 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
         // Nor these: they are for the containers of Windows images with `--sandbox`.
         closed::COMMAND => return Ok(ExitCode::from(closed::run()? as u8)),
         closed::OPEN => closed::open(rest)?,
+        lead::COMMAND => lead::run(rest)?,
         // Not for people: it runs inside the containers of `build`.
         "place" => {
             let [plan] = rest else {

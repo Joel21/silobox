@@ -147,6 +147,8 @@ them, nor images for x86-64.
 - **`update`**: puts the newest version of silobox in the place of the one that you have, after checking its sum, and
   leaves all as it was if the new one does not run. `--check` only tells what it brings. silobox itself never looks for
   versions; `silobox-gui` does once a day, unless `SILOBOX_NO_UPDATE_CHECK` is set. In Android it only tells.
+- `SILOBOX_MIRRORS=mirror.gcr.io` looks for the images of Docker Hub there first, and in Docker Hub if it does not have
+  them; there can be several, with commas. Docker Hub limits how much is downloaded without an account.
 - **`app`**: a program of another system, by itself: `silobox app setup.exe` on Linux and Android, with Wine, or
   `silobox app ./tool` for one of Linux on Windows. It sees its folder, the current one and those of the files that it is given, and keeps
   its settings in a volume. It has to be for the processor of the computer. What
@@ -286,8 +288,17 @@ options. Some things differ from Docker:
   processes that can hardly do anything. There is still no virtual machine. It takes no devices, graphics cards nor programs of
   32 bits; pipes, new processes and files in shared folders go slower ([test](tests/linux.sh), with
   `ISOLATION=kernel`). It needs the silobox for `x86_64-unknown-linux-musl`, which is the one that is published.
-- **The options of Docker for Linux**, such as `--ulimit`, `--shm-size`, `--sysctl`, `--cpuset-cpus`, `--cap-add`, `--dns` or
-  `--network host`, are also for Linux images on Windows and macOS. There, `--memory-swap` does nothing and it is said,
+- **Names and proxies that programs do not know about** ([test](tests/way.sh), [Windows images](tests/way-images.ps1)). `--dns-rule '*.example.com=10.0.0.5'` changes
+  what a name is, and `=none` takes it away. `--proxy socks5://user:password@host:1080`, or `http://`, sends by a proxy all that a
+  container says to the outside: nothing has to be set in it, the proxy looks for the names, and if it does not answer, nothing goes out in another way.
+  `--proxy @FILE` reads it from a file, so that the password is not in the command, and `--no-proxy` says what goes without it. In a Compose file, `x-dns-rule`,
+  `x-proxy` and `x-no-proxy`. A proxy only takes connections: other packets, such as the ones of QUIC, are refused, and programs go on with
+  TCP. What stays in this computer (other containers, `host.docker.internal`) does not go by it. The rules do not see questions
+  over TLS or HTTPS. On Linux it needs nftables in the kernel. Not with `--network host`. Without
+  namespaces, as on Android, programs go by the proxy too, but nothing would stop one that wanted to go out in another way.
+  In Windows images a silobox runs in the container for this, as `LocalService`, and its connections come out by a pipe.
+- **The options of Docker for Linux**, such as `--ulimit`, `--shm-size`, `--sysctl`, `--cpuset-cpus`, `--cap-add`, `--dns-option` or
+  `--network host`, are also for Linux images on Windows and macOS (`--dns` and `--dns-search` for Windows images too). There, `--memory-swap` does nothing and it is said,
   `--device` is only for USB and serial ports, `--cpuset-cpus` changes on macOS only what programs are told, and with
   `--network host` programs reach what listens in the computer and the other way, but still see an interface of their own.
   On Linux, as root it also works, with its files in `/var/lib/silobox`. `--gpus` has been tried with

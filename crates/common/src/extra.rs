@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use crate::way::{Proxy, Rule, Way};
 use serde::{Deserialize, Serialize};
 
 /// The names of the rights that the root of Linux is made of, by their number.
@@ -151,6 +152,18 @@ pub struct Extra {
     pub swap: Option<u64>,
     /// Who it asks for names.
     pub names: Vec<String>,
+    /// Where it looks for names that are not whole, instead of where this computer does.
+    pub search: Vec<String>,
+    /// How it looks for them, as in `/etc/resolv.conf`.
+    pub looks: Vec<String>,
+    /// What is said of some names, as [`crate::way::Rule`] reads it.
+    pub rules: Vec<String>,
+    /// The proxy that it goes out by without knowing it, as [`crate::way::Proxy`] reads it.
+    pub proxy: Option<String>,
+    /// Where that one is. It is found out at each start.
+    pub proxy_at: Option<std::net::SocketAddr>,
+    /// Names, addresses and networks that do not go by it.
+    pub direct: Vec<String>,
     /// Whether it has the network of the computer, and not one of its own.
     pub same_network: bool,
     /// Whether it is closed as much as it can be.
@@ -169,6 +182,46 @@ pub struct Extra {
 }
 
 impl Extra {
+    /// Whether something stands between it and the outside: rules for names, or a proxy.
+    pub fn is_led(&self) -> bool {
+        !self.rules.is_empty() || self.proxy.is_some()
+    }
+
+    /// The text of `/etc/resolv.conf`, with what has been said of how names are looked for.
+    pub fn resolver(&self, text: &str) -> String {
+        let has = [("search", &self.search), ("options", &self.looks)];
+        let mut out = String::new();
+        for line in text.lines() {
+            let first = line.split_whitespace().next().unwrap_or_default();
+            if !has
+                .iter()
+                .any(|(name, all)| *name == first && !all.is_empty())
+            {
+                out += &format!("{line}\n");
+            }
+        }
+        for (name, all) in has {
+            // A point alone is nowhere.
+            let all: Vec<_> = all
+                .iter()
+                .map(String::as_str)
+                .filter(|s| *s != ".")
+                .collect();
+            if !all.is_empty() {
+                out += &format!("{name} {}\n", all.join(" "));
+            }
+        }
+        out
+    }
+
+    /// What it is told about names, and by where it goes out.
+    pub fn way(&self) -> Result<Way, String> {
+        let rules = self.rules.iter().map(|r| Rule::parse(r));
+        let rules = rules.collect::<Result<_, _>>()?;
+        let proxy = self.proxy.as_deref().map(Proxy::parse).transpose()?;
+        Ok(Way::new(rules, proxy, &self.direct))
+    }
+
     /// The rights that its root has.
     pub fn rights(&self) -> u64 {
         if self.sandbox {

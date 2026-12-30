@@ -62,6 +62,9 @@ ENV WINEDEBUG=-all WINEPREFIX=/root/.wine
 RUN WINEDLLOVERRIDES='mscoree,mshtml=' wineboot -i >/dev/null 2>&1 && wineserver -w
 ";
 
+/// Where any Java looks for more options.
+const JAVA: &str = "JAVA_TOOL_OPTIONS=";
+
 /// Tells Wine how many points there are in an inch, or nothing for what it had. It has no other
 /// place for it, and what somebody has chosen stays.
 ///
@@ -142,11 +145,25 @@ RUN rpm -qlp /tmp/package.rpm 2>/dev/null | silobox-find && rm -rf /tmp/* && dnf
 const ANDROID: &str = "silobox-android";
 /// The same for those that only have libraries of 32 bits.
 const NARROW_ANDROID: &str = "silobox-android-32";
-const WITH_ANDROID: &str = "FROM alpine:edge
-RUN apk add -q --no-cache -X https://dl-cdn.alpinelinux.org/alpine/edge/community \\
-    -X https://dl-cdn.alpinelinux.org/alpine/edge/testing \\
+const WITH_ANDROID: &str = r#"FROM alpine:edge AS made
+RUN apk add -q --no-cache gcc musl-dev
+COPY <<'END' /more.c
+/* What libraries of Android ask for of their C library, and nothing here has. */
+#include <pthread.h>
+int bionic_mallopt(int what, int value) { return 1; }
+int bionic___register_atfork(void (*before)(void), void (*parent)(void), void (*child)(void), void *whose)
+{
+    return pthread_atfork(before, parent, child);
+}
+END
+RUN cc -shared -fPIC -O2 -s -o /libmore.so /more.c
+FROM alpine:edge
+RUN apk add -q --no-cache -X https://dl-cdn.alpinelinux.org/alpine/edge/community \
+    -X https://dl-cdn.alpinelinux.org/alpine/edge/testing \
     android-translation-layer dbus font-dejavu mesa-dri-gallium mesa-egl mesa-gles libpulse
-";
+COPY --from=made /libmore.so /usr/lib/
+ENV LD_PRELOAD=/usr/lib/libmore.so
+"#;
 
 /// The image for the programs of macOS: Darling, with the libraries that it has written again. It is
 /// brought from where its authors publish it.
@@ -768,6 +785,10 @@ pub fn app(arguments: &[String]) -> Result<Option<Run>, Failure> {
     if is_wine && cfg!(target_os = "linux") && File::open(NTSYNC).is_ok() {
         // With it threads of Windows wait for each other in the kernel, and not by asking another program.
         run.extend(["--device", NTSYNC].map(String::from));
+    }
+    if is_wine && !options.all("-e").iter().any(|v| v.starts_with(JAVA)) {
+        // Java keeps its classes in a file for the next time, that in Wine takes minutes to be made.
+        run.extend(["-e".into(), format!("{JAVA}-Xshare:off")]);
     }
     if let Some(language) = silobox_host::language()
         && (is_wine || is_android)

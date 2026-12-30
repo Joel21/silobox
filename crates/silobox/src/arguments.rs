@@ -6,6 +6,7 @@ use std::ops::RangeInclusive;
 use std::path::Path;
 use std::time::Duration;
 
+use silobox_common::way::{Proxy, Rule};
 use silobox_engine_linux::{Extra, limit, rights};
 use silobox_engine_windows::Folder;
 use silobox_host::hardware::HardwareWanted;
@@ -319,6 +320,9 @@ pub fn parse_run(arguments: &[String]) -> Result<Run, UsageError> {
             }
             "--screen" => settings.screen = true,
             "--no-host" => settings.extra.no_host = true,
+            name @ ("--dns-rule" | "--proxy" | "--no-proxy") => {
+                add_extra(&mut settings.extra, &name[2..], reader.value()?)?;
+            }
             "--sandbox" => settings.extra.sandbox = true,
             "--isolation" => settings.extra.isolated = is_isolated(reader.value()?)?,
             "--profile" => {
@@ -344,8 +348,8 @@ pub fn parse_run(arguments: &[String]) -> Result<Run, UsageError> {
             "--init" => settings.extra.first = true,
             "--privileged" => settings.extra.privileged = true,
             name @ ("--cap-add" | "--cap-drop" | "--security-opt" | "--ulimit" | "--shm-size"
-            | "--device" | "--dns" | "--memory-swap" | "--pids-limit" | "--cpuset-cpus"
-            | "--sysctl" | "--group-add") => {
+            | "--device" | "--dns" | "--dns-search" | "--dns-option" | "--memory-swap"
+            | "--pids-limit" | "--cpuset-cpus" | "--sysctl" | "--group-add") => {
                 let (name, value) = (name[2..].to_owned(), reader.value()?.to_owned());
                 if cfg!(any(target_os = "linux", target_os = "android")) || is_known(&name, &value)
                 {
@@ -530,6 +534,34 @@ pub fn add_extra(extra: &mut Extra, name: &str, value: &str) -> Result<(), Usage
             let address: std::net::IpAddr = value.parse().map_err(|_| wrong())?;
             extra.names.push(address.to_string());
         }
+        "dns-search" | "dns-option" => {
+            // They go to a file where each line says something.
+            if value.is_empty() || value.contains(|c: char| c.is_whitespace() || c.is_control()) {
+                return Err(wrong());
+            }
+            let to = match name {
+                "dns-search" => &mut extra.search,
+                _ => &mut extra.looks,
+            };
+            to.push(value.into());
+        }
+        "dns-rule" => {
+            Rule::parse(value)?;
+            extra.rules.push(value.into());
+        }
+        "proxy" => {
+            // In a file it is not seen by whoever looks at the programs that run.
+            let text = match value.strip_prefix('@') {
+                Some(file) => std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?,
+                None => value.into(),
+            };
+            Proxy::parse(text.trim())?;
+            extra.proxy = Some(text.trim().into());
+        }
+        "no-proxy" => {
+            let all = value.split(',').map(str::trim).filter(|p| !p.is_empty());
+            extra.direct.extend(all.map(String::from));
+        }
         "cpuset-cpus" => {
             for part in value.split(',') {
                 let (first, last) = part.split_once('-').unwrap_or((part, part));
@@ -588,6 +620,9 @@ pub fn settle_extra(settings: &mut Settings) -> Result<(), UsageError> {
     if extra.no_host && (extra.same_network || cfg!(target_os = "android")) {
         let why = "--no-host cannot be with the network of the computer, nor in Android";
         return Err(UsageError(why.into()));
+    }
+    if !extra.direct.is_empty() && extra.proxy.is_none() {
+        return Err("--no-proxy says what does not go by --proxy, and there is none".into());
     }
     if settings.screen
         && (extra.same_network
