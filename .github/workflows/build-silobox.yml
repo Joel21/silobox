@@ -1,0 +1,109 @@
+name: Build Silobox (Windows + Setup.exe)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+  schedule:
+    - cron: '0 6 * * 0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+
+    steps:
+      - name: Clonar repositorio
+        uses: actions/checkout@v5
+
+      - name: Instalar Rust estable (1.95+ / MSVC + target musl para debugger)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          targets: x86_64-pc-windows-msvc, x86_64-unknown-linux-musl
+
+      - name: Caché de dependencias Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Instalar Inno Setup (para generar silobox-setup.exe)
+        run: choco install innosetup -y
+
+      - name: Compilar silobox.exe y silobox-gui.exe
+        run: cargo build --release --locked
+
+      - name: Compilar silobox-debug (Linux musl, opcional para 'silobox debug')
+        continue-on-error: true
+        run: cargo build --release --locked --target x86_64-unknown-linux-musl --manifest-path crates/debugger/Cargo.toml
+
+      - name: Empaquetar ZIP portátil y generar silobox-setup.exe
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist, release-assets
+
+          # Copia todos los ejecutables generados en target/release (silobox.exe, silobox-gui.exe, etc.)
+          Copy-Item target/release/*.exe dist/
+
+          # Si se compilo el debugger Linux para contenedores, incluyelo junto a silobox.exe
+          if (Test-Path "crates/debugger/target/x86_64-unknown-linux-musl/release/silobox-debug") {
+            Copy-Item "crates/debugger/target/x86_64-unknown-linux-musl/release/silobox-debug" dist/
+          } elseif (Test-Path "target/x86_64-unknown-linux-musl/release/silobox-debug") {
+            Copy-Item "target/x86_64-unknown-linux-musl/release/silobox-debug" dist/
+          }
+
+          # 1. Crear ZIP portable
+          Compress-Archive -Path dist/* -DestinationPath release-assets/silobox-windows-x86_64.zip
+
+          # 2. Generar instalador silencioso silobox-setup.exe con Inno Setup
+          @'
+          [Setup]
+          AppName=Silobox
+          AppVersion=0.1.0
+          DefaultDirName={localappdata}\Programs\Silobox
+          DefaultGroupName=Silobox
+          PrivilegesRequired=lowest
+          ChangesEnvironment=yes
+          OutputDir=release-assets
+          OutputBaseFilename=silobox-setup-x86_64
+          Compression=lzma2
+          SolidCompression=yes
+
+          [Files]
+          Source: "dist\*"; DestDir: "{app}"; Flags: ignoreversion
+
+          [Icons]
+          Name: "{group}\Silobox GUI"; Filename: "{app}\silobox-gui.exe"
+
+          [Registry]
+          Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; ValueData: "{olddata};{app}"; Check: NeedsAddPath('{app}')
+
+          [Code]
+          function NeedsAddPath(Param: string): boolean;
+          var
+            OrigPath: string;
+          begin
+            if not RegQueryStringValue(HKEY_CURRENT_USER, 'Environment', 'Path', OrigPath) then
+            begin
+              Result := True;
+              exit;
+            end;
+            Result := Pos(';' + ExpandConstant(Param) + ';', ';' + OrigPath + ';') = 0;
+          end;
+          '@ | Set-Content -Path silobox.iss -Encoding UTF8
+
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" silobox.iss
+
+      - name: Subir artefactos a Actions
+        uses: actions/upload-artifact@v5
+        with:
+          name: silobox-windows-x86_64
+          path: release-assets/*
+          retention-days: 30
+
+      - name: Publicar en GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: silobox-win-${{ github.run_number }}
+          name: Silobox Windows Build #${{ github.run_number }}
+          files: release-assets/*
