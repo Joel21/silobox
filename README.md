@@ -149,7 +149,9 @@ them, nor images for x86-64.
   versions; `silobox-gui` does once a day, unless `SILOBOX_NO_UPDATE_CHECK` is set. In Android it only tells.
 - **`app`**: a program of another system, by itself: `silobox app setup.exe` on Linux and Android, with Wine, or
   `silobox app ./tool` for one of Linux on Windows. It sees its folder, the current one and those of the files that it is given, and keeps
-  its settings in a volume. It has to be for the processor of the computer. Applications of
+  its settings in a volume. It has to be for the processor of the computer. What
+  an installer of Windows leaves is listed by `silobox app --installed`, and started with its path, `C:\...`. A package (`.deb`, `.rpm`, `.AppImage`) is installed the
+  first time in an image of its own, and then its program is started. Applications of
   Android (`.apk`) are run on Linux, Windows and Android by [Android Translation Layer](https://gitlab.com/android_translation_layer/android_translation_layer), which
   is young: simple ones work, and most of those of the shops ask for something that it does not have yet. Windows are shown
   in the screen of the computer on Linux, and in one of silobox where programs of Linux do not know the screen, or with `--screen`:
@@ -157,6 +159,12 @@ them, nor images for x86-64.
   they play is heard, and they cannot listen. Programs
   of macOS for Intel, without windows, are run on Linux and Windows by [Darling](https://www.darlinghq.org), as `silobox app ./jq-macos-amd64 . a.json`: each
   takes about 1 s to start.
+- **`screen`**: a container of `run --screen` has a screen that is there also when nobody looks, and `app -d` leaves a program running in
+  one. `silobox screen NAME` opens it in a window, `--web` in a browser of this computer (with an address that is good once), `--term` in the
+  terminal, with its points where it knows pictures (kitty, sixel) and otherwise with halves of letters, and `--shot FILE` saves what it
+  shows, for tests and scripts. `silobox screen ssh://USER@COMPUTER/NAME` opens that of another computer that has silobox. Closing it
+  leaves the program as it was. Linux images; with `--gpus all` programs draw with the card there too. In the browser and in the terminal there is no
+  sound ([test](tests/screen.sh)).
 - **`ui`**: everything at a glance in the terminal, in the manner of [lazydocker](https://github.com/jesseduffield/lazydocker):
   projects, containers, images, volumes and networks, with logs, graphs of CPU and memory, programs and settings, and
   keys or the mouse to stop, start, open a shell, delete or free space. `watch` prints the same as JSON, a line each second.

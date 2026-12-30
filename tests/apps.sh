@@ -24,7 +24,7 @@ cd "$work"
 printf 'start /wait notepad.exe\r\n' > a.bat
 LC_ALL=en_US.UTF-8 "$s" app a.bat > log 2>&1 </dev/null &
 window Notepad
-"$s" ps -q | xargs -r "$s" rm -f >/dev/null; wait || true
+"$s" ps -q | xargs -r "$s" rm -f >/dev/null 2>&1 || true; wait || true
 
 # The same in the window of silobox, with what is written in it, and closed as any other.
 echo -n '' > t.txt; printf 'start /wait notepad.exe t.txt\r\n' > own.bat
@@ -60,7 +60,26 @@ if [ -z "$("$s" ps -q)" ] && ! xdotool search --name '^own$' >/dev/null 2>&1; th
 else
     echo "FAIL  closed"; "$s" ps; bad=1
 fi
-"$s" ps -q | xargs -r "$s" rm -f >/dev/null; wait || true
+"$s" ps -q | xargs -r "$s" rm -f >/dev/null 2>&1 || true; wait || true
+
+# A package for Debian, that needs another one, and does not say which of its programs is the one.
+if command -v dpkg-deb >/dev/null; then
+    mkdir -p deb/DEBIAN deb/usr/bin deb/usr/share/applications
+    printf 'Package: silobox-hello\nVersion: 1.0\nArchitecture: all\nDepends: x11-apps\nMaintainer: none\nDescription: hello\n' > deb/DEBIAN/control
+    printf '#!/bin/sh\necho "said: $1"\nexec xclock -name hello -title "Hello of Debian"\n' > deb/usr/bin/zz-hello
+    printf '#!/bin/sh\necho not this one\n' > deb/usr/bin/aa-other
+    chmod 755 deb/usr/bin/*
+    printf '[Desktop Entry]\nType=Application\nName=Hello\nExec=zz-hello "of the package" %%U\n' > deb/usr/share/applications/hello.desktop
+    dpkg-deb --root-owner-group -b deb silobox-hello_1.0_all.deb >/dev/null
+    for how in "" --screen; do
+        "$s" app $how silobox-hello_1.0_all.deb > log 2>&1 </dev/null &
+        if [ -z "$how" ]; then window "Hello of Debian"; else window '^silobox-hello_1.0_all$'; fi
+        if grep -q "said: of the package" log; then echo "ok    package $how"; else echo "FAIL  package"; tail -20 log; bad=1; fi
+        "$s" ps -q | xargs -r "$s" rm -f >/dev/null 2>&1 || true; wait || true
+    done
+else
+    echo "      without a package: there is no dpkg-deb"
+fi
 
 # Those of Debian also are for ARM, but do not have the last platform.
 tools=$(ls -d "${ANDROID_HOME:-/none}"/build-tools/* 2>/dev/null | sort -V | tail -1) || true
@@ -87,7 +106,7 @@ application() {
         if grep -aq "hello .*: $word" log; then echo "ok    $word"; else echo "FAIL  $word"; bad=1; fi
     done
     [ $bad = 0 ] || tail -30 log
-    "$s" ps -q | xargs -r "$s" rm -f >/dev/null; wait || true
+    "$s" ps -q | xargs -r "$s" rm -f >/dev/null 2>&1 || true; wait || true
 }
 if [ -n "$platform" ]; then
     javac -nowarn --release 8 -cp "$platform" -d classes "$here/apk/Main.java"

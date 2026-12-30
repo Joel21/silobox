@@ -511,7 +511,9 @@ fn serve(number: u32, a: [u64; 6], frame: &mut Frame) -> Result {
             ) {
                 // Android does not let it: another file with the same.
                 Err(e) if matches!(e as u32, EACCES | EPERM) => {
-                    tree::copy(&from.real, &to.real, true).map(|()| 0)
+                    tree::copy(&from.real, &to.real, true)?;
+                    count_name(&from.real, &to.real);
+                    Ok(0)
                 }
                 done => done,
             }
@@ -658,6 +660,10 @@ fn serve(number: u32, a: [u64; 6], frame: &mut Frame) -> Result {
                 return Err(EACCES as i32);
             }
             let done = own(number, [a[0], a[1], a[2], 0, 0]);
+            if a[0] as u16 == KERNEL && a[2] == LOG && done == Err(EACCES as i32) {
+                // As if Linux did not have it: `groupadd` and others only go on without it then.
+                return Err(EPROTONOSUPPORT as i32);
+            }
             if a[0] as u16 == KERNEL && a[2] == NEWS && done == Err(EACCES as i32) {
                 // Android does not tell the news of the devices, and libusb does not go on without
                 // somewhere to listen. In this one nobody ever speaks.
@@ -1091,7 +1097,10 @@ fn show(at: u64, is_new: bool, real: &Path) -> Result {
     // Nothing else would know the ones of the kernel, as pipes: they have none.
     let tag = tag(real);
     // The others have the ones of the kernel.
-    let device = tag.and_then(|t| (t[3] != 0).then_some(u64::from(t[3])));
+    let last = tag.filter(|t| t[3] != 0);
+    let is_file = last.is_some_and(|t| t[2] & S_IFMT == S_IFREG);
+    let device = last.filter(|_| !is_file).map(|t| u64::from(t[3]));
+    let names = last.filter(|_| is_file).map(|t| t[3]);
     // SAFETY: the kernel has just written it there.
     unsafe {
         if is_new {
@@ -1099,6 +1108,9 @@ fn show(at: u64, is_new: bool, real: &Path) -> Result {
             let mut mode = out.stx_mode.into();
             dress(&mut out.stx_uid, &mut out.stx_gid, &mut mode, None, tag);
             out.stx_mode = mode as u16;
+            if let Some(names) = names {
+                out.stx_nlink = names;
+            }
             if let Some(number) = device {
                 out.stx_rdev_major = (number >> 8) as u32 & 0xfff;
                 out.stx_rdev_minor = (number & 0xff | number >> 12 & !0xff) as u32;
@@ -1112,12 +1124,27 @@ fn show(at: u64, is_new: bool, real: &Path) -> Result {
                 None,
                 tag,
             );
+            if let Some(names) = names {
+                out.st_nlink = names as _;
+            }
             if let Some(number) = device {
                 out.st_rdev = number;
             }
         }
     }
     Ok(0)
+}
+
+/// Has a file and its copy, which should be two names of the same one, say so when they are asked:
+/// it is how some programs know that a lock is theirs. It is not taken back when one goes away.
+fn count_name(from: &Path, to: &Path) {
+    let Ok(mut tag) = tag_of(from) else { return };
+    if tag[2] & S_IFMT == S_IFREG {
+        tag[3] = tag[3].max(1).saturating_add(1);
+        // Without it, everything else is right.
+        let _ = tree::set_tag(from, &tag);
+        let _ = tree::set_tag(to, &tag);
+    }
 }
 
 /// The mark of a file, or the one that it would have.
@@ -1541,6 +1568,8 @@ const UNIX: u16 = 1;
 /// The kind of the sockets where the kernel speaks, and the one of its news.
 const KERNEL: u16 = 16;
 const NEWS: u64 = 15;
+/// The one where programs tell what is to be written for the administrator.
+const LOG: u64 = 9;
 
 /// `bind` and `connect`: the sockets that are files have paths.
 fn socket(number: u32, a: [u64; 6], frame: &Frame) -> Result {

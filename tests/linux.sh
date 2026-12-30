@@ -182,6 +182,9 @@ END
 printf '#!/bin/sh\necho "$(cat /built) $(cat /tmp/who) $(stat -c %%U:%%a run.sh) $A"\n' > "$work/b/run.sh"; chmod 750 "$work/b/run.sh"; ln -s run.sh "$work/b/link"
 check build 0 "$($s build -q -t nt-build "$work/b" >/dev/null; echo $?)"
 check built "built me me:750 1" "$($s run nt-build)"
+# What files say besides, and the rights that programs give.
+check extras "" "$($s build -q -t nt-build "$(dirname "$0")/extras" 2>&1 >/dev/null; mkdir "$work/x"; chmod 777 "$work/x"
+    $s run --rm nt-build 2>&1; for i in 1 2; do $s run --rm -v "$work/x:/tmp" nt-build 2>&1; done)"
 # Compose.
 mkdir "$work/c"; cat > "$work/c/compose.yaml" <<'END'
 services:
@@ -236,6 +239,7 @@ if [ "${ISOLATION:-}" = kernel ]; then
     own zeros "zeros ok " -O2
     own holes "good " "-O2 -DCOPIES"
     own leftovers "nothing left " -O1
+    own crowd "all together " -O2
     own detached "ended 300 " -O1
     check java "*21.*" "$($s run --rm eclipse-temurin:21-alpine java -version 2>&1)"
     check node "42" "$($s run --rm node:22-alpine node -e "console.log(6*7)" 2>&1 | tail -n 1)"

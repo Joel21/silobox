@@ -356,6 +356,8 @@ print(seen > 25, good)
     Test 'signals at new pages' '^19200 pages, many signals$' $text
     $text = sb run --rm -v "$PSScriptRoot\zeros.c:/z.c:ro" alpine sh -c 'apk add -q gcc musl-dev && gcc -O2 -pthread -o /z /z.c && /z'
     Test 'memory given back is there for other threads' '^zeros ok$' $text
+    $text = sb run --rm -v "$PSScriptRoot\crowd.c:/c.c:ro" alpine sh -c 'apk add -q gcc musl-dev && gcc -O2 -pthread -o /c /c.c && /c'
+    Test 'more threads than processors, all together' '^all together$' $text
     $text = sb run --rm -v "$PSScriptRoot\holes.c:/h.c:ro" alpine sh -c 'apk add -q gcc musl-dev && gcc -O2 -o /h /h.c && /h'
     Test 'files that grow and have holes' '^good$' $text
     $text = sb run --rm -v "$PSScriptRoot\leftovers.c:/l.c:ro" alpine sh -c 'apk add -q gcc musl-dev && gcc -O1 -o /l /l.c && /l'
@@ -496,6 +498,10 @@ print(seen > 25, good)
     Test 'what was built' '^built$' (sb run --rm silobox-test)
     if ($failed) { $log }
     sb rmi silobox-test | Out-Null
+    $log = sb build -q -t test-extras "$PSScriptRoot\extras"
+    Test 'what files say besides' '^$' "$(New-Item -ItemType Directory "$folder\extras" | Out-Null; sb run --rm test-extras 2>&1; foreach ($i in 1, 2) { sb run --rm -v "$folder\extras:/tmp" test-extras 2>&1 })"
+    if ($failed) { $log }
+    sb rmi test-extras | Out-Null
 
     # Stopped where it is, and seen from outside.
     $loop = 'while :; do echo a; sleep 0.05; done'
