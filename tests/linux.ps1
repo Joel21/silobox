@@ -151,6 +151,27 @@ configs:
     sb compose -f $compose stop 2>$null
     Test 'secrets, configs, and a signal' 'hidden[\s\S]*hidden[\s\S]*arch[\s\S]*asked' ((sb compose -f $compose logs 2>$null) -join "`n")
     sb compose -f $compose down -v 2>$null
+    # The files of one in memory go with the last container that has it.
+    sb volume create -o type=tmpfs test-memory | Out-Null
+    Test 'a volume in memory' '^a$' (sb run --rm -v test-memory:/v alpine sh -c 'echo a > /v/a; cat /v/a')
+    Test 'and its files' '^0$' (sb run --rm -v test-memory:/v alpine sh -c 'ls /v | wc -l')
+    sb volume rm test-memory | Out-Null
+    if ($env:GITHUB_ACTIONS) {
+        # Shared by another computer, that here is this one, for a user that only has that.
+        $shared = Join-Path $folder far
+        New-Item -ItemType Directory $shared | Out-Null
+        $secret = 'Tq7' + [guid]::NewGuid().ToString('N').Substring(0, 10)
+        net user test-share $secret /add | Out-Null
+        icacls $shared /grant 'test-share:(OI)(CI)F' | Out-Null
+        New-SmbShare -Name test-share -Path $shared -FullAccess test-share | Out-Null
+        sb volume create -o type=cifs -o "o=username=test-share,password=$secret" -o device=//localhost/test-share test-far | Out-Null
+        Test 'a volume of another computer' '^b$' (sb run --rm -v test-far:/v alpine sh -c 'echo b > /v/b; cat /v/b')
+        Test 'its files' '^b$' (Get-Content "$shared\b" -ErrorAction Ignore)
+        Test 'its password' '^False$' ("$(sb volume inspect test-far)".Contains($secret))
+        sb volume rm test-far | Out-Null
+        Test 'its files after' '^b$' (Get-Content "$shared\b" -ErrorAction Ignore)
+        Remove-SmbShare test-share -Force; net user test-share /delete | Out-Null
+    }
     Test 'volumes with no name' '^1$' ($volumes - @(sb volume ls).Count)
 
     # Files that get their names while they are being written.
@@ -304,7 +325,9 @@ print(seen > 25, good)
     $here.Stop(); sb rm -f test-two | Out-Null
     # All its processes are killed at once, as when the computer loses its power.
     $id = sb run -d --name test-one alpine sh -c 'if [ -e /kept ]; then cat /kept /new; [ -e /etc/motd ] || echo gone; exit; fi; echo one > /kept; sleep 7; echo two > /new; rm /etc/motd; sleep 1000'
-    Start-Sleep 16
+    # It is saved from time to time, and the slower the disk the less often: a minute at most, with so little.
+    $made = (Get-Date).AddSeconds(8); $end = $made.AddSeconds(70)
+    do { Start-Sleep 1; $kept = Get-ChildItem "$env:LOCALAPPDATA\silobox" -Recurse -File -Include '*.pack', '*.more' -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match $id -and $_.LastWriteTime -gt $made } } until ($kept -or (Get-Date) -gt $end)
     Get-CimInstance Win32_Process -Filter "Name='silobox.exe'" | Where-Object CommandLine -Match "supervise linux $id" | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
     Start-Sleep 1
     Test 'what it had changed when it was killed' '^one two gone$' ((sb start -a test-one) -join ' ')

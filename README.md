@@ -160,7 +160,7 @@ them, nor images for x86-64.
   then the program does not see the other windows, nor what is written in them. What
   they play is heard, and they cannot listen. Programs
   of macOS for Intel, without windows, are run on Linux and Windows by [Darling](https://www.darlinghq.org), as `silobox app ./jq-macos-amd64 . a.json`: each
-  takes about 1 s to start.
+  takes about 1 s to start. Those made with Java work too, and a script is of the system of what it has beside.
 - **`screen`**: a container of `run --screen` has a screen that is there also when nobody looks, and `app -d` leaves a program running in
   one. `silobox screen NAME` opens it in a window, `--web` in a browser of this computer (with an address that is good once), `--term` in the
   terminal, with its points where it knows pictures (kitty, sixel) and otherwise with halves of letters, and `--shot FILE` saves what it
@@ -321,7 +321,10 @@ options. Some things differ from Docker:
   `-v .\code:C:\src:ro`.
 - **`volume create`** takes `--label`, and `-o type=none -o o=bind -o device=FOLDER` for a volume whose files are in
   another folder, also in `compose` (`driver_opts`). That folder outlives the volume. If it is empty, it starts with what a
-  Linux image has there. Volumes of other kinds, as NFS, are refused: mount them in the computer and give their folder.
+  Linux image has there. `-o type=tmpfs` is for files that go with the last container that has it: they are in memory on Linux, and in
+  a folder on Windows and macOS, where a size does nothing. And `type=nfs` and `type=cifs` (`-o o=addr=…,username=…,password=…`) are
+  folders of other computers, mounted while some container has them ([tests](tests/mounts.sh)): on Linux by root, on macOS without a
+  password, and on Windows only `cifs`. Deleting the volume does not touch them. The password is kept in a file that only you read.
 - **Published ports** open on every address of the computer. For Linux images, `-p 127.0.0.1:8080:80`
   opens one only there.
 - **`--cpus` is approximate** below one processor: Windows may give less than what is asked.
